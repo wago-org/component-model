@@ -2,6 +2,8 @@ package instance
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	"github.com/wago-org/component-model/internal/abi"
 	"github.com/wago-org/component-model/internal/binary"
@@ -22,6 +24,33 @@ import (
 // to hand over.
 type HandleTable = handleTable
 
+// WithDeclaredImport registers a host function using its component signature.
+func WithDeclaredImport(iface, name string, fn HostFunc) Option {
+	return func(c *config) {
+		c.registerImport(iface, name, &hostImport{fn: fn, declared: true})
+	}
+}
+
+// WithDeclaredAsyncImport registers an async host function using its
+// component signature.
+func WithDeclaredAsyncImport(iface, name string, fn AsyncHostFunc) Option {
+	return func(c *config) {
+		c.registerImport(iface, name, &hostImport{asyncFn: fn, declared: true})
+	}
+}
+
+// WithDeclaredImportModes uses the component signature for both handlers.
+func WithDeclaredImportModes(iface, name string, syncFn HostFunc, asyncFn AsyncHostFunc) Option {
+	return func(c *config) {
+		c.registerImport(iface, name, &hostImport{fn: syncFn, asyncFn: asyncFn, declared: true})
+	}
+}
+
+// WithStrictHostImports requires the component's host bindings before linking.
+func WithStrictHostImports() Option {
+	return func(c *config) { c.strictHostImports = true }
+}
+
 // WithImportCustom registers fn as the host implementation of iface/name
 // with a hand-built signature: fd describes the WIT types and resolve maps
 // its TypeRefs back to descriptors (both from a TypeTable).
@@ -32,6 +61,12 @@ type HandleTable = handleTable
 // WIT type, at the cost of building the type table yourself.
 func WithImportCustom(iface, name string, fn HostFunc, fd binary.FuncDesc, resolve abi.Resolver) Option {
 	return withImportCustom(iface, name, fn, fd, resolve)
+}
+
+// WithCoreModule supplies a core WebAssembly module exported by an imported
+// component instance. The module is structurally checked before execution.
+func WithCoreModule(iface, name string, wasm []byte) Option {
+	return withCoreModule(iface, name, wasm)
 }
 
 // WithResourceTag declares that the resource named `name`, exported by the
@@ -100,6 +135,74 @@ func WithOptionsFactory(newOptions func() []Option) Option {
 	}
 }
 
+type interfaceOptionFactory struct {
+	matches func(string) bool
+	options func() []Option
+}
+
+// WithInterfaceOptions creates a bundle when the component or one of its
+// embedded components imports an interface with the given name prefix.
+func WithInterfaceOptions(prefix string, newOptions func() []Option) Option {
+	return WithMatchingInterfaceOptions(func(name string) bool { return strings.HasPrefix(name, prefix) }, newOptions)
+}
+
+func WithMatchingInterfaceOptions(matches func(string) bool, newOptions func() []Option) Option {
+	return func(c *config) {
+		c.interfaceOptions = append(c.interfaceOptions, interfaceOptionFactory{matches, newOptions})
+	}
+}
+
+func (c *config) applyInterfaceOptions(comp *binary.Component, importNames []string) {
+	for i := 0; i < len(c.interfaceOptions); i++ {
+		gate := c.interfaceOptions[i]
+		var matched bool
+		if importNames != nil {
+			matched = slices.ContainsFunc(importNames, gate.matches)
+		} else {
+			matched = importsMatchingInterface(comp, gate.matches)
+		}
+		if matched {
+			for _, opt := range gate.options() {
+				opt(c)
+			}
+		}
+	}
+}
+
+// appendInterfaceImportNames preserves the declaration walk and short-circuit
+// order used by importsMatchingInterface for each independent predicate.
+func appendInterfaceImportNames(names []string, comp *binary.Component) []string {
+	for _, imported := range comp.Imports {
+		if imported.ExternType == 0x05 {
+			names = append(names, imported.Name)
+			if imported.Implements != "" {
+				names = append(names, imported.Implements)
+			}
+		}
+	}
+	for _, nested := range comp.NestedComponents {
+		names = appendInterfaceImportNames(names, nested)
+	}
+	return names
+}
+
+func importsMatchingInterface(comp *binary.Component, matches func(string) bool) bool {
+	for _, im := range comp.Imports {
+		if im.ExternType != 0x05 {
+			continue
+		}
+		if matches(im.Name) || im.Implements != "" && matches(im.Implements) {
+			return true
+		}
+	}
+	for _, sub := range comp.NestedComponents {
+		if importsMatchingInterface(sub, matches) {
+			return true
+		}
+	}
+	return false
+}
+
 // HostState returns the value registered under key by WithHostState, or nil.
 func (in *Instance) HostState(key any) any {
 	if in.hostState == nil {
@@ -122,6 +225,17 @@ func (in *Instance) InstanceExports() []string {
 		out = append(out, name)
 	}
 	return out
+}
+
+// FunctionExports returns the names accepted by Invoke in lexical order.
+// Members of exported instances use qualified names such as "api#math#add".
+func (in *Instance) FunctionExports() []string {
+	names := make([]string, 0, len(in.exports))
+	for name := range in.exports {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
 }
 
 // Resources returns this instance's handle table.

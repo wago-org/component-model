@@ -202,6 +202,37 @@ func TestResolveType_Alias_Outer_SelfReferential_Success(t *testing.T) {
 	}
 }
 
+func TestOuterAliasResolvesValueTypeAtDepthLimit(t *testing.T) {
+	enclosing := &Component{
+		Types:     []Type{{Descriptor: PrimitiveDesc{Prim: "string"}}},
+		TypeSpace: []TypeSpaceEntry{{Kind: TypeSpaceDef}},
+	}
+	for index := uint32(1); index < maxComponentTypeDepth; index++ {
+		item := index - 1
+		enclosing.Types = append(enclosing.Types, Type{Descriptor: ListDesc{Element: TypeRef{TypeIndex: &item}}})
+		enclosing.TypeSpace = append(enclosing.TypeSpace, TypeSpaceEntry{Kind: TypeSpaceDef, Def: index})
+	}
+	child := &Component{
+		outerScope: &componentOuterScope{component: enclosing, typeCount: maxComponentTypeDepth},
+		Aliases:    []AliasDef{{Sort: 0x03, TargetKind: 0x02, OuterCount: 1, OuterIndex: maxComponentTypeDepth - 1}},
+		TypeSpace:  []TypeSpaceEntry{{Kind: TypeSpaceAlias}},
+	}
+	resolved, err := child.ResolveType(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for depth := maxComponentTypeDepth - 1; depth > 1; depth-- {
+		list, ok := resolved.(ListDesc)
+		if !ok || list.Element.Definition == nil {
+			t.Fatalf("at depth %d: %v, want list of captured values", depth, resolved)
+		}
+		resolved = *list.Element.Definition
+	}
+	if list, ok := resolved.(ListDesc); !ok || list.Element.Primitive != "string" {
+		t.Fatalf("innermost type = %v, want list<string>", resolved)
+	}
+}
+
 func TestResolveType_Alias_Outer_Enclosing_Unresolved(t *testing.T) {
 	c := &Component{
 		Aliases: []AliasDef{
@@ -325,5 +356,38 @@ func TestDecode_TypeSpace_ImportedType(t *testing.T) {
 	}
 	if p, ok := td.(PrimitiveDesc); !ok || p.Prim != "u32" {
 		t.Fatalf("got %#v, want PrimitiveDesc{u32}", td)
+	}
+}
+
+func TestOuterAliasRejectsFreeResourceInInstanceType(t *testing.T) {
+	data, err := fixtureFS.ReadFile("testdata/outer-alias-free-resource.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Decode(bytes.NewReader(data))
+	wantErrContains(t, err, "outer type transitively refers to resources")
+}
+
+func TestOuterAliasPreservesInterfaceTypeScope(t *testing.T) {
+	data, err := fixtureFS.ReadFile("testdata/outer-alias-closed-interface.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	comp, err := Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd, err := comp.NestedComponents[0].DeclaredInstanceFunctionType(0, nil, "make", func(r DeclaredResource) (uint32, bool) {
+		return 17, r.Interface.Name == "api" && r.Name == "item"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, ok := (*fd.Params[0].Type.Definition).(RecordDesc)
+	if !ok || len(payload.Fields) != 1 || payload.Fields[0].Type.Primitive != "u32" {
+		t.Fatalf("make parameter = %v, want record with u32 field", fd.Params[0].Type)
+	}
+	if own, ok := (*fd.Results.Unnamed.Definition).(OwnDesc); !ok || own.ResourceType != 17 {
+		t.Fatalf("make result = %v, want own<17>", fd.Results.Unnamed)
 	}
 }

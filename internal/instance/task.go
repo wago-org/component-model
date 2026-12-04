@@ -1,9 +1,11 @@
 package instance
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/wago-org/component-model/internal/abi"
+	api "github.com/wago-org/component-model/internal/engine"
 )
 
 // taskState is the Canonical ABI's Task.State (testdata/definitions.py's
@@ -31,12 +33,11 @@ type task struct {
 	inst  *Instance
 	be    *boundExport // the async export's binding; task.return validates its result against be's declared result type
 	state taskState
+	ctx   context.Context // owning invocation for a synchronous implicit task
 
-	// Exactly one of gt/st is non-nil for a task this package creates: gt
-	// for a callback lift (guest_task.go), st for a stackful lift
-	// (stackful_task.go, docs/component-model-async-stackful-design.md §2).
-	// The oracle's hand-built task keeps gt non-nil, so every existing
-	// branch it exercises is unchanged.
+	// Guest async tasks use gt for a callback lift and st for a stackful
+	// lift. Synchronous implicit tasks and directly re-exported async host
+	// tasks have no guest execution frame.
 	gt *guestTask
 	st *stackfulTask
 
@@ -95,7 +96,9 @@ type task struct {
 	// NEVER block -- blockingTask traps on it (the spec's sync-task-block
 	// trap, "cannot block a synchronous task before returning") instead of
 	// taking the nested-drive arm.
-	syncImplicit bool
+	syncImplicit        bool
+	syncSwitchSuspended bool
+	syncSwitchReady     bool
 
 	// implicitThreadIdx is this task's lazily-allocated slot in
 	// in.threads (design §4.3): 0 means "never registered" (thread.index
@@ -116,6 +119,77 @@ type task struct {
 	liveThreads int
 }
 
+// context returns the invocation context whose lifetime owns this task. A
+// core import's ctx is scoped only to that one host callback; async work that
+// survives the callback must instead retain this context and borrow the
+// callback solely for synchronous re-entry (engine.WithCaller).
+func (t *task) context() context.Context {
+	if t == nil {
+		return nil
+	}
+	if t.gt != nil {
+		return t.gt.ctx
+	}
+	if t.st != nil {
+		return t.st.ctx
+	}
+	return t.ctx
+}
+
+func resumableTaskContext(ctx context.Context, t *task) context.Context {
+	var resumable context.Context
+	if invocation := t.context(); invocation != nil {
+		resumable = api.WithCaller(invocation, ctx)
+	} else {
+		resumable = api.ResumableContext(ctx)
+	}
+	if t == nil {
+		return resumable
+	}
+	return schedulerReentryContext(resumable, t.inst)
+}
+
+// isolateRealloc supplies fresh context slots while executing a guest
+// allocator on behalf of the Canonical ABI.
+func (in *Instance) isolateRealloc(realloc abi.Realloc) abi.Realloc {
+	if in == nil || realloc.Call == nil {
+		return realloc
+	}
+	call := realloc.Call
+	realloc.Call = func(ctx context.Context, ptr, size, align, newSize uint32) (uint32, error) {
+		previousTask, previousThread, previousMayLeave := in.activeTask, in.activeThread, in.mayLeave
+		allocatorTask := in.reallocTask
+		in.reallocTask = nil
+		if allocatorTask == nil {
+			allocatorTask = new(task)
+		}
+		*allocatorTask = task{inst: in, ctx: ctx, syncImplicit: true}
+		in.activeTask, in.activeThread, in.mayLeave = allocatorTask, nil, false
+		defer func() {
+			in.activeTask, in.activeThread, in.mayLeave = previousTask, previousThread, previousMayLeave
+			*allocatorTask = task{}
+			in.reallocTask = allocatorTask
+		}()
+		return call(ctx, ptr, size, align, newSize)
+	}
+	return realloc
+}
+
+func schedulerReentryContext(ctx context.Context, in *Instance) context.Context {
+	if in != nil && in.sched != nil {
+		return in.sched.sameInvocationContext(ctx, false)
+	}
+	return ctx
+}
+
+// blockCondition distinguishes an event-dependent park from thread.yield's
+// always-ready suspension.
+type blockCondition struct {
+	ready    func() bool
+	yield    bool
+	callback context.Context
+}
+
 // taskBlocker is the mid-call suspension capability (Feature 1,
 // docs/component-model-async-final3-fable.md §1.4): implemented by
 // *stackfulTask (goroutine always live once started) and by a PROMOTED
@@ -123,7 +197,11 @@ type task struct {
 // builtins and the sync-lower delegate use it instead of testing t.st
 // directly, so both suspension flavors share one call site.
 type taskBlocker interface {
-	block(ready func() bool, cancellable bool) (cancelled bool)
+	block(condition blockCondition, cancellable bool) (cancelled bool)
+	ownerTask() *task
+	suspendedState() bool
+	promoteReady() bool
+	resumeLater()
 }
 
 // blocker returns t's live mid-call suspension primitive, or nil (then the

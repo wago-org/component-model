@@ -55,7 +55,8 @@ type guestTask struct {
 	park        guestParkKind
 	wset        *waitableSet // parkWait only
 	cancellable bool         // is the current park a cancellable suspension?
-	cancelWake  bool         // request_cancellation resumed us with Cancelled.TRUE (§2.2)
+	yielding    bool
+	cancelWake  bool // request_cancellation resumed us with Cancelled.TRUE (§2.2)
 
 	// onStart, when non-nil, is the reference OnStart: produce lifted args
 	// (lazily!) -- used by startAsyncExportTask, where args must be lifted
@@ -87,6 +88,32 @@ type guestTask struct {
 	// parkBlocked suspension (the goroutine is alive inside gt.block).
 	// Always nil for an unpromoted task.
 	seg *guestSegment
+}
+
+func (gt *guestTask) voluntarilyYielded() bool {
+	return (gt.park == parkYield || gt.yielding) && !gt.cancelWake && (!gt.cancellable || !gt.t.cancelDeliverable())
+}
+
+func (gt *guestTask) ownerTask() *task { return gt.t }
+
+func (gt *guestTask) suspendedState() bool {
+	return gt.park == parkBlocked && gt.seg != nil && gt.seg.parkReady == nil
+}
+
+func (gt *guestTask) promoteReady() bool {
+	if gt.park != parkBlocked || gt.seg == nil || gt.seg.parkReady == nil || !gt.seg.parkReady() {
+		return false
+	}
+	gt.in.sched.unpark(gt)
+	gt.seg.parkReady = nil
+	return true
+}
+
+func (gt *guestTask) resumeLater() {
+	if !gt.suspendedState() {
+		panic(fmt.Errorf("component/instance: thread is not suspended"))
+	}
+	gt.seg.parkReady = func() bool { return true }
 }
 
 // guestSegment is one run of a promoted guestTask's core code: a goroutine
@@ -122,6 +149,7 @@ func (gt *guestTask) runSegment(fn func() error) error {
 		resumeCh: make(chan resumeMode), yieldCh: make(chan struct{}),
 	}
 	gt.seg = seg
+	gt.in.sched.beginLiveGoroutine()
 	go seg.main(fn)
 	return seg.handoff(resumeNormal)
 }
@@ -133,7 +161,8 @@ func (s *guestSegment) main(fn func() error) {
 		if r := recover(); r != nil && r != any(errStackfulAbort) {
 			s.panicVal = r // real bug: surface on the driver, never swallow
 		}
-		s.gt.seg = nil          // segment over (fn returned or panicked)
+		s.gt.seg = nil // segment over (fn returned or panicked)
+		s.gt.in.sched.endLiveGoroutine()
 		s.yieldCh <- struct{}{} // final handoff
 	}()
 	if mode == resumeAbort {
@@ -163,13 +192,14 @@ func (s *guestSegment) handoff(mode resumeMode) error {
 // stackfulTask.block; the exclusive stays HELD across the park (reference
 // wait_until never releases it -- only the callback loop's frame-free WAIT
 // does, via leaveRun in advance).
-func (gt *guestTask) block(ready func() bool, cancellable bool) (cancelled bool) {
+func (gt *guestTask) block(condition blockCondition, cancellable bool) (cancelled bool) {
 	if gt.t.deliverPendingCancel(cancellable) {
 		return true
 	}
 	seg := gt.seg
 	gt.park, gt.cancellable = parkBlocked, cancellable
-	seg.parkReady = ready
+	seg.parkReady = condition.ready
+	gt.yielding = condition.yield
 	gt.in.suspendRun()   // activeTask=nil, mayEnter=true; exclusive KEPT
 	gt.in.sched.park(gt) // safe: we hold the baton
 	seg.yieldCh <- struct{}{}
@@ -179,6 +209,7 @@ func (gt *guestTask) block(ready func() bool, cancellable bool) (cancelled bool)
 	}
 	gt.park, gt.cancellable = parkNone, false
 	seg.parkReady = nil
+	gt.yielding = false
 	gt.in.enterRun(gt.t)
 	return mode == resumeCancelled
 }
@@ -214,7 +245,7 @@ func (gt *guestTask) ready() bool {
 		// exclusiveHeld/exclusiveOwner==gt.t), so held would always
 		// evaluate false here anyway -- gating on it would only risk a
 		// self-deadlock if that invariant ever shifted.
-		return gt.cancelWake || gt.t.cancelDeliverable() || gt.seg.parkReady()
+		return gt.cancelWake || gt.t.cancelDeliverable() || gt.seg.parkReady != nil && gt.seg.parkReady()
 	}
 	return false
 }
@@ -273,8 +304,8 @@ func (gt *guestTask) firstRunBody() error {
 		}
 	}
 
-	mem, memAvailable := memoryBytesOf(be.mod)
-	realloc := cachedReallocOf(gt.ctx, be)
+	mem, memAvailable := be.memoryBytes()
+	realloc := gt.in.cachedReallocOf(gt.ctx, be)
 
 	coreArgsPtr := coreValueSlicePool.Get().(*[]abi.CoreValue)
 	*coreArgsPtr = (*coreArgsPtr)[:0]
@@ -289,7 +320,7 @@ func (gt *guestTask) firstRunBody() error {
 	if len(coreArgs) != len(be.coreParamsWant) {
 		putCoreValueSlice(coreArgsPtr)
 		gt.in.leaveRun()
-		return gt.fail(fmt.Errorf("component/instance: export %q: parameter list flattens to %d core value(s) but the core signature expects %d; whole-parameter-list spilling to memory is not supported by this milestone", gt.exportName, len(coreArgs), len(be.coreParamsWant)))
+		return gt.fail(fmt.Errorf("component/instance: export %q: lowering the parameters produced %d core value(s), but the canonical signature requires %d", gt.exportName, len(coreArgs), len(be.coreParamsWant)))
 	}
 
 	numResults := be.coreResultCount
@@ -304,7 +335,8 @@ func (gt *guestTask) firstRunBody() error {
 	}
 	putCoreValueSlice(coreArgsPtr)
 
-	if err := be.coreFn.CallWithStack(gt.ctx, stack); err != nil {
+	callCtx := gt.in.sched.parkedReentryContext(gt.ctx, be.coreFn)
+	if err := be.coreFn.CallWithStack(callCtx, stack); err != nil {
 		putUint64Slice(stackPtr)
 		gt.in.leaveRun()
 		gt.in.poisoned.Store(true) // guest code actually ran and trapped -- see fail's doc
@@ -320,6 +352,7 @@ func (gt *guestTask) firstRunBody() error {
 // task.requestCancellation's inline resume) when ready() is true (or a
 // cancel forces an out-of-band wake via cancelWake).
 func (gt *guestTask) resumeReady() error {
+	gt.ctx = schedulerReentryContext(gt.ctx, gt.in)
 	switch gt.park {
 	case parkEntry:
 		gt.in.numWaitingToEnter--
@@ -397,7 +430,8 @@ func (gt *guestTask) runLoopBody(ev eventTuple) error {
 	cbStackPtr := getUint64Slice(3)
 	cbStack := *cbStackPtr
 	cbStack[0], cbStack[1], cbStack[2] = uint64(ev.code), uint64(ev.p1), uint64(ev.p2)
-	if err := gt.be.callbackFn.CallWithStack(gt.ctx, cbStack); err != nil {
+	callCtx := gt.in.sched.parkedReentryContext(gt.ctx, gt.be.callbackFn)
+	if err := gt.be.callbackFn.CallWithStack(callCtx, cbStack); err != nil {
 		putUint64Slice(cbStackPtr)
 		gt.in.leaveRun()
 		gt.in.poisoned.Store(true) // guest code actually ran and trapped -- see fail's doc
@@ -451,12 +485,11 @@ func (gt *guestTask) advance(packed uint32) error {
 	}
 }
 
-// finishExit is EXIT observed: trap_if(state != RESOLVED) (unregister_thread
-// ~522), preserving Phase 1's exact trap text ("callback returned EXIT
-// before task.return resolved the task").
+// finishExit retires the implicit callback thread. An explicit thread can
+// still resolve the task after this thread exits.
 func (gt *guestTask) finishExit() error {
 	gt.in.leaveRun()
-	if gt.t.state != taskResolved {
+	if gt.t.state != taskResolved && gt.t.liveThreads == 0 {
 		return gt.fail(fmt.Errorf("component/instance: export %q: callback returned EXIT before task.return resolved the task", gt.exportName))
 	}
 	gt.done = true

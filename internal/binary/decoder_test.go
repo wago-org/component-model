@@ -39,6 +39,205 @@ func TestDecodeRealComponent_Preamble(t *testing.T) {
 	}
 }
 
+func TestDecodeRejectsMalformedEmbeddedCoreModule(t *testing.T) {
+	core := []byte{
+		0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+		0x07, 0x01, 0x00, // export section
+		0x01, 0x01, 0x00, // type section appears too late
+	}
+	component := append(preamble(), 0x01, byte(len(core)))
+	component = append(component, core...)
+	if _, err := Decode(bytes.NewReader(component)); err == nil || !strings.Contains(err.Error(), "section") {
+		t.Fatalf("Decode error = %v, want malformed embedded core module rejection", err)
+	}
+}
+
+func TestDecodeEmbeddedCoreModuleBodyValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body []byte
+		ok   bool
+	}{
+		{"valid", []byte{0x00, 0x0b}, true},
+		{"unknown opcode", []byte{0x00, 0xff, 0x0b}, false},
+		{"missing end", []byte{0x00, 0x01}, false},
+		{"unexpected result", []byte{0x00, 0x41, 0x00, 0x0b}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core := []byte{
+				0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+				0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // one () -> () function type
+				0x03, 0x02, 0x01, 0x00, // one function using that type
+				0x0a, byte(len(tc.body) + 2), 0x01, byte(len(tc.body)),
+			}
+			core = append(core, tc.body...)
+			src := append(preamble(), 0x01, byte(len(core)))
+			src = append(src, core...)
+			decoded, err := DecodeBytes(src)
+			if (err == nil) != tc.ok {
+				t.Fatalf("DecodeBytes error = %v, want success = %t", err, tc.ok)
+			}
+			if err != nil {
+				return
+			}
+			module := decoded.CoreModules[0]
+			if module.decoded != nil {
+				t.Fatal("retained decoded core module after validation")
+			}
+			source, err := embeddedCoreModuleBytes(decoded, module)
+			if err != nil || !bytes.Equal(source, core) {
+				t.Fatalf("embedded core source = %x, error = %v", source, err)
+			}
+		})
+	}
+}
+
+func TestDecodeRejectsInvalidOuterAliases(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "sort", payload: []byte{0x01, 0x01, 0x02, 0x00, 0x00}},
+		{name: "count", payload: []byte{0x01, 0x03, 0x02, 0x01, 0x00}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			component := append(preamble(), 0x06, byte(len(test.payload)))
+			component = append(component, test.payload...)
+			if _, err := Decode(bytes.NewReader(component)); err == nil {
+				t.Fatal("expected invalid outer alias rejection")
+			}
+		})
+	}
+}
+
+func TestDecodeValidatesCustomSectionName(t *testing.T) {
+	tests := [][]byte{
+		{0x05, 'a', 'b'},
+		{0x02, 0xff, 0xfe},
+	}
+	for _, payload := range tests {
+		component := append(preamble(), 0x00, byte(len(payload)))
+		component = append(component, payload...)
+		if _, err := Decode(bytes.NewReader(component)); err == nil {
+			t.Fatalf("accepted malformed custom section name %x", payload)
+		}
+	}
+}
+
+func TestDecodeCoreTypeSection(t *testing.T) {
+	buf := append(preamble(),
+		0x03, 0x06, // core type section, six-byte payload
+		0x01,                         // one type
+		0x60, 0x01, 0x7f, 0x01, 0x7f, // (func (param i32) (result i32))
+	)
+	c, err := Decode(bytes.NewReader(buf))
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if len(c.CoreTypes) != 1 || c.CoreTypes[0].Kind != CoreTypeFunc {
+		t.Fatalf("core types = %#v, want one function type", c.CoreTypes)
+	}
+}
+
+func TestDecodeCoreTypeSectionPrefixedSubtype(t *testing.T) {
+	payload := []byte{
+		0x01,       // one type
+		0x00, 0x50, // component-level prefix, non-final subtype
+		0x00,             // no supertypes
+		0x60, 0x00, 0x00, // empty function composite type
+	}
+	buf := append(preamble(), 0x03, byte(len(payload)))
+	buf = append(buf, payload...)
+	c, err := Decode(bytes.NewReader(buf))
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if len(c.CoreTypes) != 1 || c.CoreTypes[0].Kind != CoreTypeFunc {
+		t.Fatalf("core types = %#v, want one function subtype", c.CoreTypes)
+	}
+}
+
+func TestDecodeCoreModuleTypeExternalKinds(t *testing.T) {
+	payload := []byte{
+		0x01,       // one component core type
+		0x50, 0x05, // module type with five declarations
+		0x01, 0x60, 0x00, 0x00, // type 0: () -> ()
+		0x00, 0x01, 'a', 0x01, 't', 0x01, 0x70, 0x00, 0x00, // import table funcref min 0
+		0x00, 0x01, 'b', 0x01, 'm', 0x02, 0x00, 0x00, // import memory min 0
+		0x00, 0x01, 'c', 0x01, 'g', 0x03, 0x7f, 0x00, // import immutable i32 global
+		0x00, 0x01, 'd', 0x01, 'e', 0x04, 0x00, 0x00, // import tag type 0
+	}
+	buf := append(preamble(), 0x03, byte(len(payload)))
+	buf = append(buf, payload...)
+	if _, err := Decode(bytes.NewReader(buf)); err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+}
+
+func TestDecodeCoreTypeSectionRejectsMalformedModuleTypes(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload []byte
+		want    string
+	}{
+		{
+			name:    "outer alias kind",
+			payload: []byte{0x01, 0x50, 0x01, 0x02, 0x00, 0x01, 0x01, 0x00},
+			want:    "invalid leading byte (0x0) for outer alias kind",
+		},
+		{
+			name:    "nested module type declaration",
+			payload: []byte{0x01, 0x50, 0x02, 0x01, 0x50, 0x00, 0x01, 0x60, 0x00, 0x00},
+			want:    "invalid",
+		},
+		{
+			name:    "function type index out of bounds",
+			payload: []byte{0x01, 0x50, 0x01, 0x03, 0x01, 'a', 0x00, 0x00},
+			want:    "type index out of bounds",
+		},
+		{
+			name: "duplicate export",
+			payload: []byte{0x01, 0x50, 0x04,
+				0x01, 0x60, 0x00, 0x00,
+				0x03, 0x01, 'a', 0x00, 0x00,
+				0x01, 0x60, 0x00, 0x00,
+				0x03, 0x01, 'a', 0x00, 0x01},
+			want: "export name `a` already defined",
+		},
+		{
+			name: "duplicate import",
+			payload: []byte{0x01, 0x50, 0x04,
+				0x01, 0x60, 0x00, 0x00,
+				0x00, 0x00, 0x00, 0x00, 0x00,
+				0x01, 0x60, 0x00, 0x00,
+				0x00, 0x00, 0x00, 0x00, 0x01},
+			want: "duplicate import name `:`",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			buf := append(preamble(), 0x03, byte(len(test.payload)))
+			buf = append(buf, test.payload...)
+			_, err := Decode(bytes.NewReader(buf))
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("Decode error = %v, want substring %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestDecodeRejectsCoreModuleImportOfFunctionType(t *testing.T) {
+	buf := append(preamble(),
+		0x03, 0x04, 0x01, 0x60, 0x00, 0x00,
+		0x0a, 0x07, 0x01, 0x00, 0x01, 'a', 0x00, 0x11, 0x00,
+	)
+	_, err := Decode(bytes.NewReader(buf))
+	if err == nil || !strings.Contains(err.Error(), "core type index 0 is not a module type") {
+		t.Fatalf("Decode error = %v, want core module type mismatch", err)
+	}
+}
+
 func FuzzDecodeNeverPanics(f *testing.F) {
 	f.Add([]byte{})
 	f.Add([]byte{0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00})

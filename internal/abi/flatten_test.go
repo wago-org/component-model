@@ -6,41 +6,25 @@ import (
 	"github.com/wago-org/component-model/internal/binary"
 )
 
-// --- joinCoreTypes regression tests ---
-//
-// Spec (join, applied over a set of candidates observed at a given flat
-// position): if all candidates are identical, the join is that type;
-// otherwise, if every candidate is in {i32, f32}, the join is i32;
-// otherwise the join is i64. Crucially, an i64/f64 candidate anywhere in
-// the set forces i64 even if i32/f32 also appear.
-
+// The pairwise fold must match the flat kind for an entire set of arms,
+// regardless of the order in which the arms are visited.
 func TestJoinCoreTypes(t *testing.T) {
-	tests := []struct {
-		name     string
-		types    []string
-		expected string
-	}{
-		{"empty", []string{}, "i32"}, // defensive fallback, shouldn't occur in practice
-		{"single", []string{"i32"}, "i32"},
-		{"all same i32", []string{"i32", "i32"}, "i32"},
-		{"all same f32", []string{"f32", "f32"}, "f32"},
-		{"i32/f32 -> i32", []string{"i32", "f32"}, "i32"},
-		{"f32/i32 -> i32", []string{"f32", "i32"}, "i32"},
-		// Regression: an f64 (or i64) present alongside i32/f32 must force i64,
-		// even though i32 AND f32 both appear in the set.
-		{"i32/f32/f64 -> i64", []string{"i32", "f32", "f64"}, "i64"},
-		{"i32/f32/i64 -> i64", []string{"i32", "f32", "i64"}, "i64"},
-		{"i64/f64 -> i64", []string{"i64", "f64"}, "i64"},
-		{"i32/i64 -> i64", []string{"i32", "i64"}, "i64"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := joinCoreTypes(tt.types)
-			if got != tt.expected {
-				t.Errorf("joinCoreTypes(%v) = %q, want %q", tt.types, got, tt.expected)
+	kinds := [4]string{"i32", "i64", "f32", "f64"}
+	for _, a := range kinds {
+		for _, b := range kinds {
+			for _, c := range kinds {
+				want := "i64"
+				switch {
+				case a == b && b == c:
+					want = a
+				case a != "i64" && a != "f64" && b != "i64" && b != "f64" && c != "i64" && c != "f64":
+					want = "i32"
+				}
+				if got := joinCoreType(joinCoreType(a, b), c); got != want {
+					t.Errorf("join of %s, %s, %s = %s, want %s", a, b, c, got, want)
+				}
 			}
-		})
+		}
 	}
 }
 

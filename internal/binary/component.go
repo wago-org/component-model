@@ -3,6 +3,8 @@ package binary
 import (
 	"fmt"
 	"io"
+
+	corewasm "github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 // Component represents a parsed WebAssembly Component Model container.
@@ -42,9 +44,25 @@ type Component struct {
 
 	// CoreModules are embedded core wasm modules (section 1).
 	CoreModules []CoreModule
+	// CoreModuleSpace is the interleaved core module index space, including
+	// definitions, imports, aliases, and re-exports.
+	CoreModuleSpace []CoreModuleSpaceEntry
 
 	// CoreInstances instantiate core modules with arguments (section 2).
-	CoreInstances []CoreInstance
+	CoreInstances     []CoreInstance
+	coreInstanceSpace []coreInstanceSpaceEntry
+
+	// CoreTypes contains the structurally decoded core function and module
+	// types from section 3. The graph runtime does not instantiate these
+	// type-only declarations. Retaining their order and byte ranges lets the
+	// validator build the core type index space without reparsing the binary.
+	CoreTypes []CoreType
+	// coreTypeSpace records every core type definition or alias in index-space
+	// order. A zero kind is an alias whose target kind is not locally known.
+	coreTypeSpace []CoreTypeKind
+	// coreModuleTypeSpace parallels coreTypeSpace and retains the structural
+	// module type for entries whose kind is CoreTypeModule.
+	coreModuleTypeSpace []*CoreModuleType
 
 	// Instances instantiate components with arguments (section 5).
 	Instances []Instance
@@ -67,6 +85,8 @@ type Component struct {
 	// internal/component/instance fails loud rather than trying to
 	// instantiate them.
 	NestedComponents []*Component
+	componentSpace   []componentSpaceEntry
+	outerScope       *componentOuterScope
 
 	// Aliases bring names into scope (section 6).
 	Aliases []AliasDef
@@ -84,7 +104,11 @@ type Component struct {
 	CoreFuncSpace []CoreFuncSpaceEntry
 
 	// Start is the optional start section that specifies startup behavior (section 9).
-	Start *Start
+	ValueSpace     []TypeRef
+	ValueAliases   map[uint32]ValueAlias
+	InlineValues   []uint32
+	Start          *Start
+	hasNestedStart bool
 
 	// RawSections tracks custom sections whose headers are parsed but whose
 	// payloads are intentionally skipped. Semantic sections are never skipped.
@@ -105,6 +129,20 @@ type Component struct {
 	// spaces were never built"; see graph.go.
 	Decoded bool
 }
+
+type componentSpaceEntry struct {
+	kind  componentSpaceEntryKind
+	index uint32
+}
+
+type componentSpaceEntryKind byte
+
+const (
+	componentFromDefinition componentSpaceEntryKind = iota
+	componentFromImport
+	componentFromAlias
+	componentFromExport
+)
 
 // Type represents a value type in the component type section.
 // For now, we store the raw index and a textual kind for easier debugging.
@@ -128,6 +166,7 @@ type Type struct {
 type Import struct {
 	// Name is the import name (e.g., "wasi:io/streams#input-stream").
 	Name string
+	NameAttributes
 
 	// ExternType distinguishes the import kind (e.g., component, instance, func, value, type, module).
 	ExternType byte
@@ -143,26 +182,109 @@ type Import struct {
 	// opaque. A `sub` (resource) type bound leaves TypeEqBound false.
 	TypeEqIndex uint32
 	TypeEqBound bool
+
+	ValueType  *TypeRef // only for a value import
+	ValueIndex uint32
+}
+
+// NestedInstance qualifies the names used to bind a child instance import.
+func (i Import) NestedInstance(name string) Import {
+	i.Name += "#" + name
+	if i.Implements != "" {
+		i.Implements += "#" + name
+	}
+	return i
 }
 
 // Export represents a component export binding.
 type Export struct {
 	// Name is the export name.
 	Name string
+	NameAttributes
 
 	// ExternType distinguishes the export kind.
 	ExternType byte
+	// CoreSort distinguishes core funcs/tables/memories/globals/types/modules
+	// when ExternType is the core sort (0x00).
+	CoreSort byte
 
 	// ExternIndex is the index into the appropriate namespace.
 	ExternIndex uint32
+
+	// An optional type ascription constrains the exported item's public type.
+	Ascribed           bool
+	AscribedExternType byte
+	AscribedTypeIndex  uint32
+	AscribedTypeBound  bool
+	AscribedValueType  *TypeRef
+}
+
+// NameAttributes records annotations attached to a component import or export.
+type NameAttributes struct {
+	Implements    string
+	VersionSuffix string
+	ExternalID    *string
 }
 
 // CoreModule represents an embedded core wasm module (section 1).
-// The binary is stored as an offset and size; it is not parsed here,
-// as wazy's core decoder handles that separately.
+// Offset and Size locate its original bytes for execution. The decoded module
+// is temporary storage for core types and signatures during validation.
 type CoreModule struct {
-	Offset int // byte offset in the component binary
-	Size   int // byte length of the core module
+	Offset  int // byte offset in the component binary
+	Size    int // byte length of the core module
+	decoded *corewasm.Module
+}
+
+type CoreModuleSpaceKind byte
+
+const (
+	CoreModuleFromDefinition CoreModuleSpaceKind = iota
+	CoreModuleFromImport
+	CoreModuleFromAlias
+	CoreModuleFromExport
+)
+
+type CoreModuleSpaceEntry struct {
+	Kind  CoreModuleSpaceKind
+	Index uint32
+}
+
+type CoreTypeKind byte
+
+const (
+	CoreTypeModule CoreTypeKind = 0x50
+	CoreTypeFunc   CoreTypeKind = 0x60
+	CoreTypeStruct CoreTypeKind = 0x5f
+	CoreTypeArray  CoreTypeKind = 0x5e
+)
+
+type CoreType struct {
+	Index uint32
+	Kind  CoreTypeKind
+	// Kinds contains every core type introduced by this definition. It has
+	// multiple entries for a recursive group; Kind is the first entry for
+	// compatibility with callers that only handle singleton definitions.
+	Kinds  []CoreTypeKind
+	Module *CoreModuleType
+	Offset int
+	Size   int
+}
+
+type CoreModuleType struct {
+	Types   []corewasm.RecType
+	Imports []CoreModuleTypeImport
+	Exports []CoreModuleTypeExport
+}
+
+type CoreModuleTypeImport struct {
+	Module string
+	Name   string
+	Type   corewasm.ExternType
+}
+
+type CoreModuleTypeExport struct {
+	Name string
+	Type corewasm.ExternType
 }
 
 // CoreInstantiateArg represents an argument to instantiate a core module.
@@ -186,26 +308,43 @@ type CoreInstance struct {
 	Exports   []CoreInlineExport
 }
 
+type coreInstanceSpaceEntry struct {
+	kind  coreInstanceSpaceEntryKind
+	index uint32
+}
+
+type coreInstanceSpaceEntryKind byte
+
+const (
+	coreInstanceFromDefinition coreInstanceSpaceEntryKind = iota
+	coreInstanceFromAlias
+	coreInstanceFromExport
+)
+
 // InstantiateArg represents an argument to instantiate a component.
 type InstantiateArg struct {
-	Name    string
-	Sort    byte
-	SortIdx uint32
+	Name     string
+	Sort     byte
+	CoreSort byte
+	SortIdx  uint32
 }
 
 // InlineExport represents an inlined export in an instance.
 type InlineExport struct {
-	Name    string
-	Sort    byte
-	SortIdx uint32
+	Name     string
+	Sort     byte
+	CoreSort byte
+	SortIdx  uint32
 }
 
 // Instance represents a component instance (section 5).
 type Instance struct {
-	Kind         byte   // 0x00 = instantiate, 0x01 = inline exports
-	ComponentIdx uint32 // used if Kind == 0x00
-	Args         []InstantiateArg
-	Exports      []InlineExport
+	// CoreInstanceCount records how many core instance declarations precede this one.
+	CoreInstanceCount int
+	Kind              byte   // 0x00 = instantiate, 0x01 = inline exports
+	ComponentIdx      uint32 // used if Kind == 0x00
+	Args              []InstantiateArg
+	Exports           []InlineExport
 }
 
 // CanonOpt represents a canonical option.
@@ -225,22 +364,11 @@ type CanonOpt struct {
 // typeidx) is byte-identical to 0x03's, verified against fresh wasm-tools
 // output the same way as every other kind in this table.
 //
-// CanonKindThreadYield/Index/NewIndirect/Suspend/YieldThenResume are the five
-// thread.* builtins actually exercised by the vendored async .wast suites
-// (cancellable, sync-barges-in, trap-if-sync-and-waitable-set, trap-if-
-// block-and-sync); their opcodes and payload grammars are taken from the
+// The thread.* opcodes and payload grammars are taken from the
 // component-model spec's design/mvp/Binary.md canon-definitions EBNF (the
-// 🧵/🔀 threads-proposal entries), cross-checked against `wasm-tools dump`
-// on those four fixtures. The REMAINING thread.* opcodes (0x28 resume-later,
-// 0x2a/0x2c/0x2d suspend/yield-then-promote, 0x40-0x42 spawn-ref/spawn-
-// indirect/available-parallelism) are deliberately NOT added here: no
-// vendored suite decodes one, so their byte layouts are unverified against
-// a real fixture -- add them (and their decode case) only once a suite that
-// actually needs them shows up. Decoding these five is NOT the same as
-// implementing thread.* execution (no runtime support exists for any of
-// them -- see stream_builtins.go/async_builtins.go's absence of a
-// thread.yield/thread.new-indirect host func); every suite that reaches one
-// at CALL time (not just decode) still traps or hangs on its own, real gap.
+// threads-proposal entries), cross-checked against the vendored fixtures.
+// Decode support and execution support remain separate: the runtime implements
+// the forms bound in graph.go, while unsupported execution paths trap loudly.
 const (
 	CanonKindLift              byte = 0x00
 	CanonKindLower             byte = 0x01
@@ -249,41 +377,50 @@ const (
 	CanonKindResourceRep       byte = 0x04
 	CanonKindResourceDropAsync byte = 0x07
 
-	CanonKindTaskCancel               byte = 0x05
-	CanonKindSubtaskCancel            byte = 0x06
-	CanonKindTaskReturn               byte = 0x09
-	CanonKindContextGet               byte = 0x0a
-	CanonKindContextSet               byte = 0x0b
-	CanonKindThreadYield              byte = 0x0c
-	CanonKindSubtaskDrop              byte = 0x0d
-	CanonKindStreamNew                byte = 0x0e
-	CanonKindStreamRead               byte = 0x0f
-	CanonKindStreamWrite              byte = 0x10
-	CanonKindStreamCancelRead         byte = 0x11
-	CanonKindStreamCancelWrite        byte = 0x12
-	CanonKindStreamDropReadable       byte = 0x13
-	CanonKindStreamDropWritable       byte = 0x14
-	CanonKindFutureNew                byte = 0x15
-	CanonKindFutureRead               byte = 0x16
-	CanonKindFutureWrite              byte = 0x17
-	CanonKindFutureCancelRead         byte = 0x18
-	CanonKindFutureCancelWrite        byte = 0x19
-	CanonKindFutureDropReadable       byte = 0x1a
-	CanonKindFutureDropWritable       byte = 0x1b
-	CanonKindErrorContextNew          byte = 0x1c
-	CanonKindErrorContextDebugMessage byte = 0x1d
-	CanonKindErrorContextDrop         byte = 0x1e
-	CanonKindWaitableSetNew           byte = 0x1f
-	CanonKindWaitableSetWait          byte = 0x20
-	CanonKindWaitableSetPoll          byte = 0x21
-	CanonKindWaitableSetDrop          byte = 0x22
-	CanonKindWaitableJoin             byte = 0x23
-	CanonKindBackpressureInc          byte = 0x24
-	CanonKindBackpressureDec          byte = 0x25
-	CanonKindThreadIndex              byte = 0x26
-	CanonKindThreadNewIndirect        byte = 0x27
-	CanonKindThreadSuspend            byte = 0x29
-	CanonKindThreadYieldThenResume    byte = 0x2b
+	CanonKindTaskCancel                 byte = 0x05
+	CanonKindSubtaskCancel              byte = 0x06
+	CanonKindTaskReturn                 byte = 0x09
+	CanonKindContextGet                 byte = 0x0a
+	CanonKindContextSet                 byte = 0x0b
+	CanonKindThreadYield                byte = 0x0c
+	CanonKindSubtaskDrop                byte = 0x0d
+	CanonKindStreamNew                  byte = 0x0e
+	CanonKindStreamRead                 byte = 0x0f
+	CanonKindStreamWrite                byte = 0x10
+	CanonKindStreamCancelRead           byte = 0x11
+	CanonKindStreamCancelWrite          byte = 0x12
+	CanonKindStreamDropReadable         byte = 0x13
+	CanonKindStreamDropWritable         byte = 0x14
+	CanonKindFutureNew                  byte = 0x15
+	CanonKindFutureRead                 byte = 0x16
+	CanonKindFutureWrite                byte = 0x17
+	CanonKindFutureCancelRead           byte = 0x18
+	CanonKindFutureCancelWrite          byte = 0x19
+	CanonKindFutureDropReadable         byte = 0x1a
+	CanonKindFutureDropWritable         byte = 0x1b
+	CanonKindErrorContextNew            byte = 0x1c
+	CanonKindErrorContextDebugMessage   byte = 0x1d
+	CanonKindErrorContextDrop           byte = 0x1e
+	CanonKindWaitableSetNew             byte = 0x1f
+	CanonKindWaitableSetWait            byte = 0x20
+	CanonKindWaitableSetPoll            byte = 0x21
+	CanonKindWaitableSetDrop            byte = 0x22
+	CanonKindWaitableJoin               byte = 0x23
+	CanonKindBackpressureInc            byte = 0x24
+	CanonKindBackpressureDec            byte = 0x25
+	CanonKindThreadIndex                byte = 0x26
+	CanonKindThreadNewIndirect          byte = 0x27
+	CanonKindThreadResumeLater          byte = 0x28
+	CanonKindThreadSuspend              byte = 0x29
+	CanonKindThreadSuspendThenResume    byte = 0x2a
+	CanonKindThreadYieldThenResume      byte = 0x2b
+	CanonKindThreadSuspendThenPromote   byte = 0x2c
+	CanonKindThreadYieldThenPromote     byte = 0x2d
+	CanonKindStreamForward              byte = 0x2e
+	CanonKindFutureForward              byte = 0x2f
+	CanonKindThreadSpawnRef             byte = 0x40
+	CanonKindThreadSpawnIndirect        byte = 0x41
+	CanonKindThreadAvailableParallelism byte = 0x42
 )
 
 // Canon represents a canonical lift/lower binding (section 8).
@@ -302,6 +439,9 @@ type Canon struct {
 	// Async is the async_:bool payload of subtask.cancel, stream.cancel-read/
 	// -write, and future.cancel-read/-write.
 	Async bool
+	// Shared is the shared?:bool payload on thread.spawn-ref,
+	// thread.spawn-indirect, and thread.available-parallelism.
+	Shared bool
 
 	// Cancellable is waitable-set.wait/poll's cancellable:bool payload, and
 	// (decode-only -- see CanonKindThreadYield's doc) thread.yield/thread.
@@ -369,6 +509,15 @@ type Start struct {
 	FuncIdx     uint32
 	Args        []uint32
 	ResultCount uint32
+	ValueIndex  uint32 // first value produced by the start
+	// Counts of preceding declarations that can execute guest code.
+	CoreInstanceCount int
+	InstanceCount     int
+}
+
+// HasStart reports whether this component or an embedded definition declares a start.
+func (c *Component) HasStart() bool {
+	return c.Start != nil || c.hasNestedStart
 }
 
 // RawSection represents a section header we parsed but did not fully decode.
@@ -675,10 +824,28 @@ func canonKindName(k byte) string {
 		return "thread.index"
 	case CanonKindThreadNewIndirect:
 		return "thread.new-indirect"
+	case CanonKindThreadResumeLater:
+		return "thread.resume-later"
 	case CanonKindThreadSuspend:
 		return "thread.suspend"
+	case CanonKindThreadSuspendThenResume:
+		return "thread.suspend-then-resume"
 	case CanonKindThreadYieldThenResume:
 		return "thread.yield-then-resume"
+	case CanonKindThreadSuspendThenPromote:
+		return "thread.suspend-then-promote"
+	case CanonKindThreadYieldThenPromote:
+		return "thread.yield-then-promote"
+	case CanonKindStreamForward:
+		return "stream.forward"
+	case CanonKindFutureForward:
+		return "future.forward"
+	case CanonKindThreadSpawnRef:
+		return "thread.spawn-ref"
+	case CanonKindThreadSpawnIndirect:
+		return "thread.spawn-indirect"
+	case CanonKindThreadAvailableParallelism:
+		return "thread.available-parallelism"
 	default:
 		return fmt.Sprintf("canon kind %#x", k)
 	}

@@ -1,0 +1,26 @@
+(component
+  (import "host" (instance $host
+    (export "item" (type $item (sub resource)))
+    (export "make" (func (result (own $item))))
+    (export "check" (func (param "item" (borrow $item))))))
+  (alias export $host "item" (type $item))
+  (alias export $host "make" (func $make))
+  (alias export $host "check" (func $check))
+  (core func $make (canon lower (func $make)))
+  (core func $check (canon lower (func $check)))
+  (core func $drop (canon resource.drop $item))
+  (core module $body
+    (import "host" "make" (func $make (result i32)))
+    (import "host" "check" (func $check (param i32)))
+    (import "host" "drop" (func $drop (param i32)))
+    (func (export "run")
+      (local $item i32)
+      (local.set $item (call $make))
+      (call $check (local.get $item))
+      (call $drop (local.get $item))))
+  (core instance $imports
+    (export "make" (func $make))
+    (export "check" (func $check))
+    (export "drop" (func $drop)))
+  (core instance $body (instantiate $body (with "host" (instance $imports))))
+  (func (export "run") (canon lift (core func $body "run"))))

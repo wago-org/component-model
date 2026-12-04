@@ -197,6 +197,59 @@ func TestDecodeAsyncBuiltins_Canons(t *testing.T) {
 	}
 }
 
+func TestDecodeForwardAndThreadPromotionCanons(t *testing.T) {
+	payload := []byte{
+		0x07,
+		CanonKindThreadSuspendThenPromote, 0x00,
+		CanonKindThreadYieldThenPromote, 0x00,
+		CanonKindStreamForward, 0x01,
+		CanonKindFutureForward, 0x02,
+		CanonKindThreadSpawnRef, 0x00, 0x03,
+		CanonKindThreadSpawnIndirect, 0x01, 0x04, 0x05,
+		CanonKindThreadAvailableParallelism, 0x01,
+	}
+	buf := append(preamble(), 0x08, byte(len(payload)))
+	buf = append(buf, payload...)
+	component, err := Decode(bytes.NewReader(buf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	canons := component.Canons
+	if len(canons) != 7 {
+		t.Fatalf("decoded %d canons", len(canons))
+	}
+	if canons[2].Kind != CanonKindStreamForward || canons[2].TypeIdx != 1 || canons[3].Kind != CanonKindFutureForward || canons[3].TypeIdx != 2 {
+		t.Fatalf("forward canons = %#v, %#v", canons[2], canons[3])
+	}
+	if canons[4].Shared || canons[4].TypeIdx != 3 {
+		t.Fatalf("spawn-ref = %#v", canons[4])
+	}
+	if !canons[5].Shared || canons[5].TypeIdx != 4 || canons[5].TableIdx != 5 {
+		t.Fatalf("spawn-indirect = %#v", canons[5])
+	}
+	if !canons[6].Shared {
+		t.Fatalf("available-parallelism = %#v", canons[6])
+	}
+}
+
+func TestDecodeGCCanonOptions(t *testing.T) {
+	buf := []byte{
+		0x02,       // two options
+		0x09,       // gc
+		0x08, 0x03, // core-type 3
+	}
+	opts, next, err := decodeCanonOpts(buf, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next != len(buf) {
+		t.Fatalf("next = %d, want %d", next, len(buf))
+	}
+	if len(opts) != 2 || opts[0].Kind != 0x09 || opts[1].Kind != 0x08 || opts[1].Idx != 3 {
+		t.Fatalf("options = %+v", opts)
+	}
+}
+
 // TestDecodeAsyncBuiltins_CoreFuncSpace checks that every one of the 24 async
 // canons occupies the component's core func index space (none of them are
 // canon lift, so none should land in ComponentFuncSpace) -- this is the

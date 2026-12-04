@@ -74,6 +74,10 @@ func lowerFlatImpl(v Value, t binary.TypeDesc, resolve Resolver, realloc Realloc
 			return nil, err
 		}
 		return lowerFlatList(v, elemType, resolve, realloc, mem)
+	case binary.FixedLengthListDesc:
+		return lowerFlatFixedLengthList(v, desc, resolve, realloc, mem)
+	case binary.MapDesc:
+		return lowerFlatList(v, desc.Pair(), resolve, realloc, mem)
 
 	case binary.RecordDesc:
 		return lowerFlatRecord(v, desc, resolve, realloc, mem)
@@ -265,6 +269,29 @@ func lowerFlatList(v Value, elemType binary.TypeDesc, resolve Resolver, realloc 
 	}, nil
 }
 
+func lowerFlatFixedLengthList(v Value, desc binary.FixedLengthListDesc, resolve Resolver, realloc Realloc, mem []byte) ([]CoreValue, error) {
+	list, ok := v.([]Value)
+	if !ok {
+		return nil, fmt.Errorf("lowerFlat fixed-length list: expected []Value, got %T", v)
+	}
+	if uint64(len(list)) != uint64(desc.Length) {
+		return nil, fmt.Errorf("lowerFlat fixed-length list: expected %d elements, got %d", desc.Length, len(list))
+	}
+	elem, err := resolveType(&desc.Element, resolve)
+	if err != nil {
+		return nil, err
+	}
+	flat := make([]CoreValue, 0, len(list))
+	for i := range list {
+		elemFlat, err := lowerFlatImpl(list[i], elem, resolve, realloc, mem)
+		if err != nil {
+			return nil, fmt.Errorf("lowerFlat fixed-length list element %d: %w", i, err)
+		}
+		flat = append(flat, elemFlat...)
+	}
+	return flat, nil
+}
+
 // lowerFlatRecord lowers a record value.
 func lowerFlatRecord(v Value, desc binary.RecordDesc, resolve Resolver, realloc Realloc, mem []byte) ([]CoreValue, error) {
 	fields, ok := v.([]Value)
@@ -451,7 +478,7 @@ func lowerFlatFlags(v Value, desc binary.FlagsDesc) ([]CoreValue, error) {
 	if !ok {
 		return nil, fmt.Errorf("lowerFlat flags: expected uint32, got %T", v)
 	}
-	return []CoreValue{NewCoreValueI32(flags)}, nil
+	return []CoreValue{NewCoreValueI32(maskFlags(flags, len(desc.Names)))}, nil
 }
 
 // lowerFlatEnum lowers an enum value.
@@ -591,7 +618,7 @@ func spillValue(v Value, t binary.TypeDesc, mem []byte, resolve Resolver, reallo
 	}
 
 	// Allocate memory.
-	ptr, err := realloc.Grow(0, 0, align, size)
+	ptr, mem, err := realloc.growMemory(mem, 0, 0, align, size)
 	if err != nil {
 		return 0, fmt.Errorf("spillValue: realloc failed: %w", err)
 	}
@@ -614,6 +641,10 @@ func spillValue(v Value, t binary.TypeDesc, mem []byte, resolve Resolver, reallo
 //
 // This mirrors the canonical ABI lift_flat() function.
 func LiftFlat(vals []CoreValue, t binary.TypeDesc, resolve Resolver, mem []byte) (Value, error) {
+	return UTF8.LiftFlat(vals, t, resolve, mem)
+}
+
+func (encoding StringEncoding) LiftFlat(vals []CoreValue, t binary.TypeDesc, resolve Resolver, mem []byte) (Value, error) {
 	flatTypes, err := Flatten(t, resolve)
 	if err != nil {
 		return nil, err
@@ -625,15 +656,30 @@ func LiftFlat(vals []CoreValue, t binary.TypeDesc, resolve Resolver, mem []byte)
 			return nil, fmt.Errorf("LiftFlat: expected 1 value for spilled type, got %d", len(vals))
 		}
 		ptr := vals[0].AsI32()
-		return Load(mem, ptr, t, resolve)
+		return encoding.Load(mem, ptr, t, resolve)
 	}
 
 	// Non-spilled: lift from the core values. The iterator is pooled (it
 	// escapes into liftFlatImpl as a valueIter interface, so a fresh one would
 	// allocate every call); nothing retains it past liftFlatImpl's return.
 	vi := getCoreValueIter(vals)
-	val, err := liftFlatImpl(vi, t, resolve, mem)
+	val, err := encoding.liftFlatImpl(vi, t, resolve, mem)
 	putCoreValueIter(vi)
+	return val, err
+}
+
+// LiftFlatStack lifts a non-spilled value from core stack words. The caller
+// supplies the flat kinds computed when it bound the parameter. The result
+// does not retain the stack or the iterator.
+func (encoding StringEncoding) LiftFlatStack(words []uint64, kinds []string, t binary.TypeDesc, resolve Resolver, mem []byte) (Value, error) {
+	if len(words) != len(kinds) || len(words) > MaxFlatParams {
+		return nil, fmt.Errorf("LiftFlatStack: got %d core words for %d flat kinds", len(words), len(kinds))
+	}
+	it := rawStackIterPool.Get().(*rawStackIter)
+	it.words, it.kinds = words, kinds
+	val, err := encoding.liftFlatImpl(it, t, resolve, mem)
+	*it = rawStackIter{}
+	rawStackIterPool.Put(it)
 	return val, err
 }
 
@@ -647,26 +693,30 @@ type valueIter interface {
 // vi can be either a *CoreValueIter or any other type implementing valueIter.
 // mem is only threaded through for the string/list cases, which must load
 // their backing data from linear memory even in the flat ABI.
-func liftFlatImpl(vi valueIter, t binary.TypeDesc, resolve Resolver, mem []byte) (Value, error) {
+func (encoding StringEncoding) liftFlatImpl(vi valueIter, t binary.TypeDesc, resolve Resolver, mem []byte) (Value, error) {
 	switch desc := t.(type) {
 	case binary.PrimitiveDesc:
-		return liftFlatPrimitive(vi, desc.Prim, mem)
+		return encoding.liftFlatPrimitive(vi, desc.Prim, mem)
 
 	case binary.ListDesc:
 		elemType, err := resolveType(&desc.Element, resolve)
 		if err != nil {
 			return nil, err
 		}
-		return liftFlatList(vi, elemType, resolve, mem)
+		return encoding.liftFlatList(vi, elemType, resolve, mem)
+	case binary.FixedLengthListDesc:
+		return encoding.liftFlatFixedLengthList(vi, desc, resolve, mem)
+	case binary.MapDesc:
+		return encoding.liftFlatList(vi, desc.Pair(), resolve, mem)
 
 	case binary.RecordDesc:
-		return liftFlatRecord(vi, desc, resolve, mem)
+		return encoding.liftFlatRecord(vi, desc, resolve, mem)
 
 	case binary.VariantDesc:
-		return liftFlatVariant(vi, desc, resolve, mem)
+		return encoding.liftFlatVariant(vi, desc, resolve, mem)
 
 	case binary.TupleDesc:
-		return liftFlatTuple(vi, desc, resolve, mem)
+		return encoding.liftFlatTuple(vi, desc, resolve, mem)
 
 	case binary.FlagsDesc:
 		return liftFlatFlags(vi, desc)
@@ -679,10 +729,10 @@ func liftFlatImpl(vi valueIter, t binary.TypeDesc, resolve Resolver, mem []byte)
 		if err != nil {
 			return nil, err
 		}
-		return liftFlatOption(vi, elemType, resolve, mem)
+		return encoding.liftFlatOption(vi, elemType, resolve, mem)
 
 	case binary.ResultDesc:
-		return liftFlatResult(vi, desc, resolve, mem)
+		return encoding.liftFlatResult(vi, desc, resolve, mem)
 
 	case binary.OwnDesc, binary.BorrowDesc, binary.StreamDesc, binary.FutureDesc:
 		// stream/future values are opaque i32 handles, same lifting as
@@ -704,25 +754,23 @@ func liftFlatImpl(vi valueIter, t binary.TypeDesc, resolve Resolver, mem []byte)
 // liftFlatPrimitive lifts a primitive value. mem is only used by the string
 // case (strings must load their UTF-8 bytes from linear memory even in the
 // flat ABI).
-func liftFlatPrimitive(vi valueIter, prim string, mem []byte) (Value, error) {
+func (encoding StringEncoding) liftFlatPrimitive(vi valueIter, prim string, mem []byte) (Value, error) {
 	// A string is the only primitive that reads more than one core value
 	// (ptr, len) and loads from memory; every other primitive is a single
-	// scalar core value, lifted by liftScalarPrimitive.
+	// scalar core value, lifted by LiftScalarPrimitive.
 	if prim == "string" {
-		return liftFlatString(vi, mem)
+		return encoding.liftFlatString(vi, mem)
 	}
 	cv, err := vi.Next()
 	if err != nil {
 		return nil, err
 	}
-	return liftScalarPrimitive(cv, prim)
+	return LiftScalarPrimitive(cv, prim)
 }
 
-// liftScalarPrimitive lifts a single (non-string) primitive from one core value
-// -- the direct path the compiled LiftStep uses for a scalar result, with no
-// iterator and no Flatten. Kept byte-for-byte equivalent to the per-case logic
-// liftFlatPrimitive used inline.
-func liftScalarPrimitive(cv CoreValue, prim string) (Value, error) {
+// LiftScalarPrimitive lifts a non-string primitive from one core value.
+// The caller supplies the primitive type resolved when binding the function.
+func LiftScalarPrimitive(cv CoreValue, prim string) (Value, error) {
 	switch prim {
 	case "bool":
 		return cv.AsI32() != 0, nil
@@ -777,7 +825,7 @@ func liftScalarPrimitive(cv CoreValue, prim string) (Value, error) {
 // the canonical ABI's lift_flat_string() (definitions.py), which calls
 // load_string_from_range() -- the same helper loadString uses for the
 // Store/Load path (see loadStringFromRange in memory.go).
-func liftFlatString(vi valueIter, mem []byte) (Value, error) {
+func (encoding StringEncoding) liftFlatString(vi valueIter, mem []byte) (Value, error) {
 	ptrCV, err := vi.Next()
 	if err != nil {
 		return nil, err
@@ -786,7 +834,7 @@ func liftFlatString(vi valueIter, mem []byte) (Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	s, err := loadStringFromRange(mem, ptrCV.AsI32(), lenCV.AsI32())
+	s, err := encoding.loadStringFromRange(mem, ptrCV.AsI32(), lenCV.AsI32())
 	if err != nil {
 		return nil, fmt.Errorf("liftFlatString: %w", err)
 	}
@@ -799,7 +847,7 @@ func liftFlatString(vi valueIter, mem []byte) (Value, error) {
 // canonical ABI's lift_flat_list() (definitions.py), which calls
 // load_list_from_range() -- the same helper loadList uses for the
 // Store/Load path (see loadListFromRange in memory.go).
-func liftFlatList(vi valueIter, elemType binary.TypeDesc, resolve Resolver, mem []byte) (Value, error) {
+func (encoding StringEncoding) liftFlatList(vi valueIter, elemType binary.TypeDesc, resolve Resolver, mem []byte) (Value, error) {
 	ptrCV, err := vi.Next()
 	if err != nil {
 		return nil, err
@@ -808,22 +856,40 @@ func liftFlatList(vi valueIter, elemType binary.TypeDesc, resolve Resolver, mem 
 	if err != nil {
 		return nil, err
 	}
-	list, err := loadListFromRange(mem, ptrCV.AsI32(), lenCV.AsI32(), elemType, resolve)
+	list, err := (memoryLoader{StringEncoding: encoding}).loadListFromRange(mem, ptrCV.AsI32(), lenCV.AsI32(), elemType, resolve)
 	if err != nil {
 		return nil, fmt.Errorf("liftFlatList: %w", err)
 	}
 	return list, nil
 }
 
+func (encoding StringEncoding) liftFlatFixedLengthList(vi valueIter, desc binary.FixedLengthListDesc, resolve Resolver, mem []byte) (Value, error) {
+	if uint64(desc.Length) > uint64(maxListElements) {
+		return nil, fmt.Errorf("liftFlat fixed-length list element count %d exceeds limit %d", desc.Length, maxListElements)
+	}
+	elem, err := resolveType(&desc.Element, resolve)
+	if err != nil {
+		return nil, err
+	}
+	list := make([]Value, int(desc.Length))
+	for i := range list {
+		list[i], err = encoding.liftFlatImpl(vi, elem, resolve, mem)
+		if err != nil {
+			return nil, fmt.Errorf("liftFlat fixed-length list element %d: %w", i, err)
+		}
+	}
+	return list, nil
+}
+
 // liftFlatRecord lifts a record value.
-func liftFlatRecord(vi valueIter, desc binary.RecordDesc, resolve Resolver, mem []byte) (Value, error) {
+func (encoding StringEncoding) liftFlatRecord(vi valueIter, desc binary.RecordDesc, resolve Resolver, mem []byte) (Value, error) {
 	result := make([]Value, len(desc.Fields))
 	for i, field := range desc.Fields {
 		fieldType, err := resolveType(&field.Type, resolve)
 		if err != nil {
 			return nil, err
 		}
-		v, err := liftFlatImpl(vi, fieldType, resolve, mem)
+		v, err := encoding.liftFlatImpl(vi, fieldType, resolve, mem)
 		if err != nil {
 			return nil, fmt.Errorf("liftFlat record field %s: %w", field.Name, err)
 		}
@@ -833,7 +899,7 @@ func liftFlatRecord(vi valueIter, desc binary.RecordDesc, resolve Resolver, mem 
 }
 
 // liftFlatVariant lifts a variant value.
-func liftFlatVariant(vi valueIter, desc binary.VariantDesc, resolve Resolver, mem []byte) (Value, error) {
+func (encoding StringEncoding) liftFlatVariant(vi valueIter, desc binary.VariantDesc, resolve Resolver, mem []byte) (Value, error) {
 	// Get the flattened variant type.
 	variantFlat, err := Flatten(desc, resolve)
 	if err != nil {
@@ -889,7 +955,7 @@ func liftFlatVariant(vi valueIter, desc binary.VariantDesc, resolve Resolver, me
 		if err != nil {
 			return nil, err
 		}
-		payload, err = liftFlatImpl(coerceVI, caseType, resolve, mem)
+		payload, err = encoding.liftFlatImpl(coerceVI, caseType, resolve, mem)
 		if err != nil {
 			return nil, fmt.Errorf("liftFlat variant case %d: %w", caseIdx, err)
 		}
@@ -997,14 +1063,14 @@ func deCoerceValue(cv CoreValue, have, want string) CoreValue {
 }
 
 // liftFlatTuple lifts a tuple value.
-func liftFlatTuple(vi valueIter, desc binary.TupleDesc, resolve Resolver, mem []byte) (Value, error) {
+func (encoding StringEncoding) liftFlatTuple(vi valueIter, desc binary.TupleDesc, resolve Resolver, mem []byte) (Value, error) {
 	result := make([]Value, len(desc.Elements))
 	for i, elemRef := range desc.Elements {
 		elemType, err := resolveType(&elemRef, resolve)
 		if err != nil {
 			return nil, err
 		}
-		v, err := liftFlatImpl(vi, elemType, resolve, mem)
+		v, err := encoding.liftFlatImpl(vi, elemType, resolve, mem)
 		if err != nil {
 			return nil, fmt.Errorf("liftFlat tuple element %d: %w", i, err)
 		}
@@ -1019,7 +1085,14 @@ func liftFlatFlags(vi valueIter, desc binary.FlagsDesc) (Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	return cv.AsI32(), nil
+	return maskFlags(cv.AsI32(), len(desc.Names)), nil
+}
+
+func maskFlags(flags uint32, count int) uint32 {
+	if count >= 32 {
+		return flags
+	}
+	return flags & (uint32(1)<<count - 1)
 }
 
 // liftFlatEnum lifts an enum value.
@@ -1039,7 +1112,7 @@ func liftFlatEnum(vi valueIter, desc binary.EnumDesc) (Value, error) {
 // Mirrors lowerFlatOption: the "none" case must consume (and discard) the
 // same zero-padding lowerFlatOption emitted for T's flat width, so the
 // value-iterator stays aligned for whatever follows the option.
-func liftFlatOption(vi valueIter, elemType binary.TypeDesc, resolve Resolver, mem []byte) (Value, error) {
+func (encoding StringEncoding) liftFlatOption(vi valueIter, elemType binary.TypeDesc, resolve Resolver, mem []byte) (Value, error) {
 	cv, err := vi.Next()
 	if err != nil {
 		return nil, err
@@ -1061,7 +1134,7 @@ func liftFlatOption(vi valueIter, elemType binary.TypeDesc, resolve Resolver, me
 		return nil, nil
 	case 1:
 		// Some
-		return liftFlatImpl(vi, elemType, resolve, mem)
+		return encoding.liftFlatImpl(vi, elemType, resolve, mem)
 	default:
 		return nil, fmt.Errorf("liftFlat option: invalid discriminant %d", disc)
 	}
@@ -1073,7 +1146,7 @@ func liftFlatOption(vi valueIter, elemType binary.TypeDesc, resolve Resolver, me
 // were coerced up to the joined type on the way out are decoded correctly,
 // and any joined positions the active arm didn't fill are consumed and
 // discarded so the outer iterator stays aligned.
-func liftFlatResult(vi valueIter, desc binary.ResultDesc, resolve Resolver, mem []byte) (Value, error) {
+func (encoding StringEncoding) liftFlatResult(vi valueIter, desc binary.ResultDesc, resolve Resolver, mem []byte) (Value, error) {
 	cv, err := vi.Next()
 	if err != nil {
 		return nil, err
@@ -1126,7 +1199,7 @@ func liftFlatResult(vi valueIter, desc binary.ResultDesc, resolve Resolver, mem 
 		if err != nil {
 			return nil, err
 		}
-		payload, err = liftFlatImpl(coerceVI, armType, resolve, mem)
+		payload, err = encoding.liftFlatImpl(coerceVI, armType, resolve, mem)
 		if err != nil {
 			return nil, fmt.Errorf("liftFlat result payload: %w", err)
 		}

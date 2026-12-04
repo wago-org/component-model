@@ -26,14 +26,14 @@ const (
 // requireSchedulable panics unless the call is provably on the instance's
 // driving goroutine: (a) no guest task is active (between Calls -- host code
 // path), or (b) a scheduler thunk is executing (in.sched.pumping), or (c) a
-// host import invocation is on the stack (in.inHostCall, bracketed by
-// buildHostWrapper/buildAsyncHostWrapper). A live activeTask WITHOUT (b)/(c)
+// host import or stream/future callback is on the stack (in.inHostCall).
+// A live activeTask WITHOUT (b)/(c)
 // means "called concurrently from another goroutine while the guest runs" --
 // the one illegal shape (mirrors AsyncCall.Resolve's identical guard in
 // async_host_import.go).
 func (in *Instance) requireSchedulable(op string) {
 	if in.activeTask != nil && !in.sched.pumping && in.inHostCall == 0 {
-		panic(fmt.Errorf("component/instance: %s called outside the instance scheduler while a task is active; external completion requires CallAsync (not yet implemented)", op))
+		panic(fmt.Errorf("component/instance: %s called outside the instance scheduler while a task is active; use HostCall.Post to run stream and future operations on the scheduler", op))
 	}
 }
 
@@ -69,17 +69,15 @@ type FutureReader struct {
 }
 
 // resolveNewElem computes elemSz/align/numeric for elem exactly as the
-// stream.new/future.new bind path does (stream_builtins.go's
-// resolveStreamOrFutureElem), applying the same no-resource-in-element bind
-// refusal, but starting from a caller-supplied binary.TypeDesc instead of a
-// canon.TypeIdx (there is no canon here -- NewStream/NewFuture are called
-// directly by host Go code).
+// stream.new/future.new bind path does, starting from a caller-supplied
+// descriptor instead of a component type index. Owned resource values use
+// their host representations in stream and future buffers.
 func resolveNewElem(resolve abi.Resolver, elem binary.TypeDesc) (elemSz, align uint32, numeric bool, err error) {
 	if elem == nil {
 		return 0, 0, true, nil
 	}
-	if elemContainsResourceHandle(elem, resolve, 0) {
-		return 0, 0, false, fmt.Errorf("stream/future element type contains an own/borrow resource handle, which is not supported by this milestone")
+	if elemContainsBorrowHandle(elem, resolve, 0) {
+		return 0, 0, false, fmt.Errorf("stream/future element type contains a borrow handle")
 	}
 	elemSz, err = abi.Size(elem, resolve)
 	if err != nil {
@@ -92,6 +90,40 @@ func resolveNewElem(resolve abi.Resolver, elem binary.TypeDesc) (elemSz, align u
 	return elemSz, align, noneOrNumberType(elem), nil
 }
 
+// TakeStream transfers a readable stream handle returned by an export to Go.
+// Call it between guest calls or from the instance scheduler. The handle is
+// retired on success. Close the returned reader when finished with it.
+func (in *Instance) TakeStream(handle uint32) (*StreamReader, error) {
+	in.requireSchedulable("TakeStream")
+	table := in.resources
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	entry, _ := table.entryAt(handle)
+	end, err := readableStreamEnd(entry, handle)
+	if err != nil {
+		return nil, err
+	}
+	table.removeEntryLocked(handle)
+	return &StreamReader{in: in, shared: end.shared, state: copyIdle}, nil
+}
+
+// TakeFuture transfers a readable future handle returned by an export to Go.
+// Call it between guest calls or from the instance scheduler. The handle is
+// retired on success. Close the returned reader when finished with it.
+func (in *Instance) TakeFuture(handle uint32) (*FutureReader, error) {
+	in.requireSchedulable("TakeFuture")
+	table := in.resources
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	entry, _ := table.entryAt(handle)
+	end, err := readableFutureEnd(entry, handle)
+	if err != nil {
+		return nil, err
+	}
+	table.removeEntryLocked(handle)
+	return &FutureReader{in: in, shared: end.shared, state: copyIdle}, nil
+}
+
 // NewStream creates a stream pair for passing data INTO or OUT OF the guest:
 // the host keeps one end (the returned *StreamWriter); the returned
 // abi.Value is the *sharedStream identity, ready to hand to the guest as a
@@ -100,22 +132,69 @@ func resolveNewElem(resolve abi.Resolver, elem binary.TypeDesc) (elemSz, align u
 // result (host_import.go's allocHandleResult does the same). elem is nil for
 // a bare stream.
 func (in *Instance) NewStream(elem binary.TypeDesc) (*StreamWriter, abi.Value, error) {
-	elemSz, align, numeric, err := resolveNewElem(in.resolve, elem)
+	return in.NewStreamWithResolver(elem, in.resolve)
+}
+
+// NewStreamWithResolver creates a stream whose element type comes from a Go
+// TypeTable. Use the resolver that owns its type references.
+func (in *Instance) NewStreamWithResolver(elem binary.TypeDesc, resolve abi.Resolver) (*StreamWriter, abi.Value, error) {
+	elemSz, align, numeric, err := resolveNewElem(resolve, elem)
 	if err != nil {
 		return nil, nil, err
 	}
-	shared := &sharedStream{elem: elem, elemSz: elemSz, align: align, numeric: numeric}
+	shared := &sharedStream{elem: elem, elemIn: in, elemResolve: resolve, elemSz: elemSz, align: align, numeric: numeric}
 	return &StreamWriter{in: in, shared: shared, state: copyIdle}, shared, nil
 }
 
 // NewFuture is NewStream's future twin.
 func (in *Instance) NewFuture(elem binary.TypeDesc) (*FutureWriter, abi.Value, error) {
-	elemSz, align, numeric, err := resolveNewElem(in.resolve, elem)
+	return in.NewFutureWithResolver(elem, in.resolve)
+}
+
+// NewFutureWithResolver creates a future whose element type comes from a Go
+// TypeTable. Use the resolver that owns its type references.
+func (in *Instance) NewFutureWithResolver(elem binary.TypeDesc, resolve abi.Resolver) (*FutureWriter, abi.Value, error) {
+	elemSz, align, numeric, err := resolveNewElem(resolve, elem)
 	if err != nil {
 		return nil, nil, err
 	}
-	shared := &sharedFuture{elem: elem, elemSz: elemSz, align: align, numeric: numeric}
+	shared := &sharedFuture{elem: elem, elemIn: in, elemResolve: resolve, elemSz: elemSz, align: align, numeric: numeric}
 	return &FutureWriter{in: in, shared: shared, state: copyIdle}, shared, nil
+}
+
+// Done closes when either stream end is dropped. Obtain it on the instance's
+// scheduler. The returned channel can be observed from any goroutine.
+func (w *StreamWriter) Done() <-chan struct{} {
+	w.in.requireSchedulable("StreamWriter.Done")
+	if w.shared.closed == nil {
+		w.shared.closed = make(chan struct{})
+		if w.shared.dropped {
+			close(w.shared.closed)
+		}
+	}
+	return w.shared.closed
+}
+
+// OnClose runs fn on the instance's scheduler when either stream end drops.
+// It runs immediately if the stream is already closed. Use this for host
+// cleanup that has to finish before the guest can continue after a drop.
+func (w *StreamWriter) OnClose(fn func()) {
+	w.in.requireSchedulable("StreamWriter.OnClose")
+	if fn == nil {
+		return
+	}
+	if w.shared.dropped {
+		fn()
+		return
+	}
+	if previous := w.shared.onClose; previous != nil {
+		w.shared.onClose = func() {
+			previous()
+			fn()
+		}
+	} else {
+		w.shared.onClose = fn
+	}
 }
 
 func (w *StreamWriter) copying() bool { return w.state == copyCopying || w.state == copyCancelling }
@@ -131,17 +210,29 @@ func (w *StreamWriter) copying() bool { return w.state == copyCopying || w.state
 // A second Write before onDone fires panics: rendezvous streams have no
 // host-side queue, by design.
 func (w *StreamWriter) Write(vals []abi.Value, onDone func(res CopyResult, n uint32)) {
+	w.write(newHostReadBuffer(vals), onDone)
+}
+
+// WriteBytes offers a byte slice to a stream<u8>. The caller owns the slice
+// and may reuse it when onDone fires.
+func (w *StreamWriter) WriteBytes(data []byte, onDone func(res CopyResult, n uint32)) {
+	requireByteStream(w.shared)
+	w.write(newByteBuffer(data), onDone)
+}
+
+func (w *StreamWriter) write(buf copyBuffer, onDone func(res CopyResult, n uint32)) {
 	w.in.requireSchedulable("StreamWriter.Write")
 	if w.state != copyIdle {
 		panic(fmt.Errorf("component/instance: StreamWriter.Write called while a previous Write is still pending"))
 	}
-	buf := newHostReadBuffer(vals)
 	w.state = copyCopying
 	fire := func(res copyResult) {
 		w.state = copyIdle
 		if res == copyDropped {
 			w.state = copyDone
 		}
+		w.in.inHostCall++
+		defer func() { w.in.inHostCall-- }()
 		onDone(CopyResult(res), buf.progressed())
 	}
 	// onCopy fires only if THIS Write itself parked (no reader was ready
@@ -154,7 +245,7 @@ func (w *StreamWriter) Write(vals []abi.Value, onDone func(res CopyResult, n uin
 		reclaim()
 		fire(copyCompleted)
 	}
-	err := w.shared.write(nil, buf, onCopy, fire)
+	err := w.shared.write(nil, buf, nil, onCopy, fire)
 	if err != nil {
 		panic(fmt.Errorf("component/instance: StreamWriter.Write: %w", err))
 	}
@@ -167,7 +258,11 @@ func (w *StreamWriter) Close() {
 	if w.copying() {
 		panic(fmt.Errorf("component/instance: StreamWriter.Close called during a pending Write; Cancel it first"))
 	}
+	peerWaiter := w.shared.pendingWaitable
 	w.shared.drop()
+	if err := peerWaiter.resumeSync(); err != nil {
+		panic(fmt.Errorf("component/instance: StreamWriter.Close: resume synchronous peer: %w", err))
+	}
 	w.state = copyDone
 }
 
@@ -188,18 +283,32 @@ func (r *StreamReader) copying() bool { return r.state == copyCopying || r.state
 
 // Read requests up to n elements. Same one-shot/park contract as Write.
 func (r *StreamReader) Read(n uint32, onDone func(res CopyResult, vals []abi.Value)) {
+	buf := newHostWriteBuffer(n)
+	r.read(buf, func(res CopyResult) { onDone(res, buf.vals) })
+}
+
+// ReadBytes makes data available as a destination for stream<u8> bytes. The
+// caller may reuse data when onDone fires.
+func (r *StreamReader) ReadBytes(data []byte, onDone func(res CopyResult, n uint32)) {
+	requireByteStream(r.shared)
+	buf := newByteBuffer(data)
+	r.read(buf, func(res CopyResult) { onDone(res, buf.progress) })
+}
+
+func (r *StreamReader) read(buf copyBuffer, onDone func(res CopyResult)) {
 	r.in.requireSchedulable("StreamReader.Read")
 	if r.state != copyIdle {
 		panic(fmt.Errorf("component/instance: StreamReader.Read called while a previous Read is still pending"))
 	}
-	buf := newHostWriteBuffer(n)
 	r.state = copyCopying
 	fire := func(res copyResult) {
 		r.state = copyIdle
 		if res == copyDropped {
 			r.state = copyDone
 		}
-		onDone(CopyResult(res), buf.vals)
+		r.in.inHostCall++
+		defer func() { r.in.inHostCall-- }()
+		onDone(CopyResult(res))
 	}
 	// See StreamWriter.Write's onCopy doc: reclaim-then-fire inline is the
 	// host end's delivery step.
@@ -207,7 +316,7 @@ func (r *StreamReader) Read(n uint32, onDone func(res CopyResult, vals []abi.Val
 		reclaim()
 		fire(copyCompleted)
 	}
-	err := r.shared.read(nil, buf, onCopy, fire)
+	err := r.shared.read(nil, buf, nil, onCopy, fire)
 	if err != nil {
 		panic(fmt.Errorf("component/instance: StreamReader.Read: %w", err))
 	}
@@ -220,7 +329,11 @@ func (r *StreamReader) Close() {
 	if r.copying() {
 		panic(fmt.Errorf("component/instance: StreamReader.Close called during a pending Read; Cancel it first"))
 	}
+	peerWaiter := r.shared.pendingWaitable
 	r.shared.drop()
+	if err := peerWaiter.resumeSync(); err != nil {
+		panic(fmt.Errorf("component/instance: StreamReader.Close: resume synchronous peer: %w", err))
+	}
 	r.state = copyDone
 }
 
@@ -245,8 +358,10 @@ func (w *FutureWriter) Set(v abi.Value, onDone func(res CopyResult)) {
 	}
 	buf := newHostReadBuffer([]abi.Value{v})
 	w.state = copyCopying
-	err := w.shared.write(nil, buf, func(res copyResult) {
+	err := w.shared.write(nil, buf, nil, func(res copyResult) {
 		w.state = copyDone // a future is one-shot: completed or dropped, both terminal
+		w.in.inHostCall++
+		defer func() { w.in.inHostCall-- }()
 		onDone(CopyResult(res))
 	})
 	if err != nil {
@@ -274,12 +389,14 @@ func (r *FutureReader) Get(onDone func(res CopyResult, v abi.Value)) {
 	}
 	buf := newHostWriteBuffer(1)
 	r.state = copyCopying
-	err := r.shared.read(nil, buf, func(res copyResult) {
+	err := r.shared.read(nil, buf, nil, func(res copyResult) {
 		r.state = copyDone
 		var v abi.Value
 		if len(buf.vals) == 1 {
 			v = buf.vals[0]
 		}
+		r.in.inHostCall++
+		defer func() { r.in.inHostCall-- }()
 		onDone(CopyResult(res), v)
 	})
 	if err != nil {

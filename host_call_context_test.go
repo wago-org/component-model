@@ -18,6 +18,12 @@ var hostCallContextComponent []byte
 //go:embed testdata/host_call_context_forwarded.wasm
 var hostCallContextForwardedComponent []byte
 
+//go:embed testdata/host_call_context_sibling.wasm
+var hostCallContextSiblingComponent []byte
+
+//go:embed testdata/forwarded_host_resource.wasm
+var forwardedHostResourceComponent []byte
+
 type hostContextValueKey struct{}
 
 func TestHostImportReceivesActiveCallCancellation(t *testing.T) {
@@ -27,6 +33,7 @@ func TestHostImportReceivesActiveCallCancellation(t *testing.T) {
 	}{
 		{"direct", hostCallContextComponent},
 		{"forwarded", hostCallContextForwardedComponent},
+		{"sibling", hostCallContextSiblingComponent},
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			for _, deadline := range []bool{false, true} {
@@ -116,6 +123,40 @@ func TestHostImportContextExpiresAfterCallback(t *testing.T) {
 		t.Run(fmt.Sprintf("queried=%v", query), func(t *testing.T) {
 			testHostImportContextExpiresAfterCallback(t, query)
 		})
+	}
+}
+
+func TestForwardedHostResourceDropsInChild(t *testing.T) {
+	ctx := context.Background()
+	rt, ref := loadService(t, nil)
+	defer rt.Close()
+	const iface = "test:resources/host"
+	const tag uint32 = 700
+	acquire := func(context.Context, []component.Value) ([]component.Value, error) {
+		return []component.Value{uint32(42)}, nil
+	}
+	var dropped []uint32
+	err := ref.With(func(service component.Service) error {
+		return service.WithInstance(ctx, forwardedHostResourceComponent, func(in *component.Instance) error {
+			_, err := in.Invoke(ctx, "run")
+			if err == nil && (len(dropped) != 1 || dropped[0] != 42) {
+				return fmt.Errorf("guest dropped %v, want [42]", dropped)
+			}
+			return err
+		},
+			component.WithResourceTag(iface, "token", tag),
+			component.WithImport(iface, "acquire", acquire, nil, []component.TypeDesc{component.OwnDesc{ResourceType: tag}}),
+			component.WithHostResourceDtor(tag, func(_ context.Context, rep uint32) error {
+				dropped = append(dropped, rep)
+				return nil
+			}),
+		)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dropped) != 1 {
+		t.Fatalf("guest and teardown dropped %v, want one destructor call", dropped)
 	}
 }
 

@@ -24,6 +24,13 @@ func Flatten(t binary.TypeDesc, resolve Resolver) ([]string, error) {
 	// Composite types
 	case binary.ListDesc:
 		return flattenList(desc, resolve)
+	case binary.FixedLengthListDesc:
+		return flattenFixedLengthList(desc, resolve)
+	case binary.MapDesc:
+		if err := validateMap(desc, resolve); err != nil {
+			return nil, err
+		}
+		return flatKindsStringPtrs, nil
 	case binary.RecordDesc:
 		return flattenRecord(desc, resolve)
 	case binary.VariantDesc:
@@ -161,7 +168,7 @@ func flattenPrimitive(prim string) ([]string, error) {
 		return flatKindsStringPtrs, nil
 	case "error-context":
 		// error-context is an opaque i32 handle, exactly like own/borrow --
-		// see lowerPrimitiveCore/liftScalarPrimitive's "error-context" cases.
+		// see lowerPrimitiveCore/LiftScalarPrimitive's "error-context" cases.
 		return flatKindsI32, nil
 	default:
 		return nil, fmt.Errorf("unknown primitive type: %s", prim)
@@ -174,6 +181,40 @@ func flattenList(_ binary.ListDesc, _ Resolver) ([]string, error) {
 	// Dynamic list: pointer + length (as i32 + i32)
 	// Note: we don't use elemFlat for dynamic lists; fixed-length lists would use it.
 	return flatKindsStringPtrs, nil
+}
+
+func flattenFixedLengthList(desc binary.FixedLengthListDesc, resolve Resolver) ([]string, error) {
+	elem, err := resolveType(&desc.Element, resolve)
+	if err != nil {
+		return nil, err
+	}
+	elemFlat, err := Flatten(elem, resolve)
+	if err != nil {
+		return nil, err
+	}
+	if desc.Length == 0 || len(elemFlat) == 0 {
+		return nil, nil
+	}
+	// Every consumer spills once a type exceeds MaxFlatParams. Cap the
+	// materialized shape one slot beyond that threshold so a malicious length
+	// cannot force an allocation proportional to an untrusted u32.
+	width := uint64(len(elemFlat)) * uint64(desc.Length)
+	if width > MaxFlatParams {
+		width = MaxFlatParams + 1
+	}
+	flat := make([]string, 0, int(width))
+	for range desc.Length {
+		remaining := int(width) - len(flat)
+		if remaining <= 0 {
+			break
+		}
+		if remaining < len(elemFlat) {
+			flat = append(flat, elemFlat[:remaining]...)
+			break
+		}
+		flat = append(flat, elemFlat...)
+	}
+	return flat, nil
 }
 
 func flattenRecord(desc binary.RecordDesc, resolve Resolver) ([]string, error) {
@@ -193,52 +234,25 @@ func flattenRecord(desc binary.RecordDesc, resolve Resolver) ([]string, error) {
 }
 
 func flattenVariant(desc binary.VariantDesc, resolve Resolver) ([]string, error) {
-	// Flatten discriminant first
-	discType := DiscriminantType(len(desc.Cases))
-	discFlat, err := flattenPrimitive(discType)
+	flat, err := flattenPrimitive(DiscriminantType(len(desc.Cases)))
 	if err != nil {
 		return nil, err
 	}
-
-	// Collect all case payloads and join their types
-	var caseFlats [][]string
 	for _, c := range desc.Cases {
-		if c.Type != nil {
-			ct, err := resolveType(c.Type, resolve)
-			if err != nil {
-				return nil, err
-			}
-			cFlat, err := Flatten(ct, resolve)
-			if err != nil {
-				return nil, err
-			}
-			caseFlats = append(caseFlats, cFlat)
+		if c.Type == nil {
+			continue
 		}
+		ct, err := resolveType(c.Type, resolve)
+		if err != nil {
+			return nil, err
+		}
+		arm, err := Flatten(ct, resolve)
+		if err != nil {
+			return nil, err
+		}
+		flat = joinFlatArm(flat, arm)
 	}
-
-	// Join all case flats together by position
-	var joined []string
-	maxLen := 0
-	for _, cFlat := range caseFlats {
-		if len(cFlat) > maxLen {
-			maxLen = len(cFlat)
-		}
-	}
-
-	for i := 0; i < maxLen; i++ {
-		var candidates []string
-		for _, cFlat := range caseFlats {
-			if i < len(cFlat) {
-				candidates = append(candidates, cFlat[i])
-			}
-		}
-		if len(candidates) > 0 {
-			joined = append(joined, joinCoreTypes(candidates))
-		}
-	}
-
-	// Prepend discriminant
-	return append(discFlat, joined...), nil
+	return flat, nil
 }
 
 func flattenTuple(desc binary.TupleDesc, resolve Resolver) ([]string, error) {
@@ -290,90 +304,46 @@ func flattenOption(desc binary.OptionDesc, resolve Resolver) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Discriminant (u8) + max(element)
-	// u8 flattens to i32, join with element
-	var candidates []string
-	candidates = append(candidates, "i32") // discriminant
-	candidates = append(candidates, elemFlat...)
-	return candidates, nil
+	return append(flatKindsI32, elemFlat...), nil
 }
 
 func flattenResult(desc binary.ResultDesc, resolve Resolver) ([]string, error) {
-	// Result is a variant: discriminant (u8) + max(ok, error)
-	var okFlat, errFlat []string
-	var err error
-
-	if desc.Ok != nil {
-		okT, e := resolveType(desc.Ok, resolve)
-		if e != nil {
-			return nil, e
+	flat := flatKindsI32
+	for _, ref := range [2]*binary.TypeRef{desc.Ok, desc.Err} {
+		if ref == nil {
+			continue
 		}
-		okFlat, err = Flatten(okT, resolve)
+		t, err := resolveType(ref, resolve)
 		if err != nil {
 			return nil, err
 		}
-	}
-
-	if desc.Err != nil {
-		errT, e := resolveType(desc.Err, resolve)
-		if e != nil {
-			return nil, e
-		}
-		errFlat, err = Flatten(errT, resolve)
+		arm, err := Flatten(t, resolve)
 		if err != nil {
 			return nil, err
 		}
+		flat = joinFlatArm(flat, arm)
 	}
-
-	// Join ok and error flats by position
-	var joined []string
-	maxLen := max(len(errFlat), max(len(okFlat), 0))
-
-	for i := range maxLen {
-		var candidates []string
-		if i < len(okFlat) {
-			candidates = append(candidates, okFlat[i])
-		}
-		if i < len(errFlat) {
-			candidates = append(candidates, errFlat[i])
-		}
-		if len(candidates) > 0 {
-			joined = append(joined, joinCoreTypes(candidates))
-		}
-	}
-
-	// Prepend discriminant (u8, flattens to i32)
-	return append([]string{"i32"}, joined...), nil
+	return flat, nil
 }
 
-// ------- Helper: Join core types -------
+// joinFlatArm merges a payload into the output after its discriminant.
+// A discriminant-only output has no overlapping lanes, so its first append
+// copies into owned storage before any lanes can be updated.
+func joinFlatArm(flat, arm []string) []string {
+	overlap := min(len(flat)-1, len(arm))
+	for i := range overlap {
+		flat[i+1] = joinCoreType(flat[i+1], arm[i])
+	}
+	return append(flat, arm[overlap:]...)
+}
 
-// joinCoreTypes merges multiple core types at the same position in the flat sequence.
-// This mirrors the canonical ABI join() function applied pairwise across a set of
-// candidates: if all types are identical, return that type; otherwise, if every
-// candidate is in {i32, f32}, the join is i32; otherwise (any i64 or f64 present,
-// or a mix that isn't purely i32/f32) the join is i64.
-func joinCoreTypes(types []string) string {
-	if len(types) == 0 {
-		return "i32" // shouldn't happen
+// joinCoreType preserves identical types, joins mixed 32-bit types as i32,
+// and joins every other mixed pair as i64.
+func joinCoreType(a, b string) string {
+	if a == b {
+		return a
 	}
-
-	// Check if all are the same
-	all := types[0]
-	allSame := true
-	allI32OrF32 := true
-	for _, t := range types {
-		if t != all {
-			allSame = false
-		}
-		if t != "i32" && t != "f32" {
-			allI32OrF32 = false
-		}
-	}
-	if allSame {
-		return all
-	}
-	if allI32OrF32 {
+	if (a == "i32" || a == "f32") && (b == "i32" || b == "f32") {
 		return "i32"
 	}
 	return "i64"

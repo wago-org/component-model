@@ -89,7 +89,7 @@ func (in *Instance) assertThreadsQuiescent(when string) {
 func threadYieldHostFunc(in *Instance, canon binary.Canon) hostFuncDef {
 	in.syncTaskNeeded, in.mayBlockSync = true, true
 	cancellable := canon.Cancellable
-	fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
+	fn := api.GoModuleFunc(func(ctx context.Context, _ api.Module, stack []uint64) {
 		requireMayLeave(in, "thread.yield")
 		t := in.activeTask
 		blk := in.currentBlocker() // design §5.2: a spawned guestThread's own baton first
@@ -102,7 +102,7 @@ func threadYieldHostFunc(in *Instance, canon binary.Canon) hostFuncDef {
 			// already-queued thunks/ready tasks), exactly the reference's
 			// "yielded thread re-enters the waiting list BEHIND already-ready
 			// threads".
-			if blk.block(func() bool { return true }, cancellable) {
+			if blk.block(blockCondition{ready: func() bool { return true }, yield: true, callback: ctx}, cancellable) {
 				stack[0] = 1 // Cancelled.TRUE
 				return
 			}
@@ -147,16 +147,10 @@ func threadYieldHostFunc(in *Instance, canon binary.Canon) hostFuncDef {
 	return hostFuncDef{fn: fn, params: nil, results: []api.ValueType{api.ValueTypeI32}}
 }
 
-// This section continues the thread.* runtime with "Stage C"
-// (docs/component-model-async-threads-design-fable.md §4.2-§4.4, §12): binds
-// for thread.suspend/thread.index/thread.new-indirect. thread.suspend gets a
-// real (if narrow) body -- it is genuinely CALLED by trap-if-block-and-sync's
-// trap-if-suspend. thread.index gets a real body too (its lazy implicit-slot
-// allocation is cheap and self-contained), but is never called by any
-// vendored suite at runtime -- only unit-tested (§4.3's doc). thread.
-// new-indirect's BIND path resolves the real target table + signature; its
-// call body was originally a fail-loud stub and now (Stage D, §4.4/§12) does
-// the real spawn -- see threadNewIndirectHostFunc's own doc.
+// This section implements the component thread table and the thread builtins
+// currently supported by the runtime. Unsupported forms bind successfully only
+// when their binary shape and core signature are known, then trap explicitly at
+// call time.
 
 // threadTable is the instance-scoped thread index space (design
 // §3/§4.3/§12): the reference's inst.threads (definitions.py:201, :509), a
@@ -221,6 +215,21 @@ func (tt *threadTable) getThread(idx uint32) (*guestThread, bool) {
 	return th, ok
 }
 
+func (tt *threadTable) getBlocker(idx uint32) (taskBlocker, bool) {
+	if idx == 0 || int(idx) >= len(tt.slots) {
+		return nil, false
+	}
+	switch v := tt.slots[idx].(type) {
+	case *guestThread:
+		return v, true
+	case implicitThreadMarker:
+		blk := v.t.blocker()
+		return blk, blk != nil
+	default:
+		return nil, false
+	}
+}
+
 // guestThread is an explicitly-spawned thread of execution (canon
 // thread.new-indirect) -- the reference's Thread (definitions.py:323) for
 // the non-implicit case (design §3). Same goroutine+baton primitive as
@@ -245,21 +254,60 @@ type guestThread struct {
 	// Thread.suspended(): not resumable by the scheduler, only by an explicit
 	// thread.yield-then-resume switch); parkReady != nil means WAITING
 	// (Thread.waiting()).
-	parked      bool
-	parkReady   func() bool
-	cancellable bool
-	cancelWake  bool
+	parked       bool
+	parkReady    func() bool
+	cancellable  bool
+	yielding     bool
+	cancelWake   bool
+	parkedCaller context.Context
 
 	done     bool
 	err      error
 	panicVal any
 }
 
+func (th *guestThread) voluntarilyYielded() bool {
+	return th.yielding && !th.cancelWake && (!th.cancellable || !th.t.cancelDeliverable())
+}
+
+func (th *guestThread) ownerTask() *task { return th.t }
+
 // suspendedState reports the reference's Thread.suspended(): parked with no
 // ready predicate, resumable only by an explicit thread.yield-then-resume
 // switch or a cancellable cancel delivery -- never by the scheduler's own
 // ready() scan (see ready's doc below).
 func (th *guestThread) suspendedState() bool { return th.parked && th.parkReady == nil }
+
+func (th *guestThread) promoteReady() bool {
+	if !th.parked || th.parkReady == nil || !th.parkReady() {
+		return false
+	}
+	th.in.sched.unpark(th)
+	th.parkReady = nil
+	return true
+}
+
+func (th *guestThread) resumeLater() {
+	if !th.suspendedState() {
+		panic(fmt.Errorf("component/instance: thread %d is not suspended", th.index))
+	}
+	th.parkReady = func() bool { return true }
+	if !th.spawned {
+		th.in.sched.park(th)
+	}
+}
+
+func prepareThreadResume(ctx context.Context, blk taskBlocker, direct bool) {
+	th, ok := blk.(*guestThread)
+	if !ok || th.spawned {
+		return
+	}
+	if direct {
+		th.ctx = resumableTaskContext(ctx, th.t)
+	} else {
+		th.ctx = api.WithoutCaller(th.t.context())
+	}
+}
 
 // ready mirrors the reference Thread.ready() (:340) plus wazy's cancel-wake
 // convention. Deliberately scoped tighter than stackfulTask.ready's sparkBlock
@@ -272,6 +320,20 @@ func (th *guestThread) ready() bool {
 		(th.cancelWake || (th.cancellable && th.t.cancelDeliverable()) || th.parkReady())
 }
 
+func (s *sched) parkedReentryContext(ctx context.Context, fn api.Function) context.Context {
+	if s == nil || s.parkedNativeThreads == 0 {
+		return ctx
+	}
+	for _, task := range s.parked {
+		if other, ok := task.(*guestThread); ok {
+			if joined, matched := api.WithParkedCaller(ctx, other.parkedCaller, fn); matched {
+				return s.sameInvocationContext(joined, true)
+			}
+		}
+	}
+	return ctx
+}
+
 // resumeReady is called by sched.step (driver), pumpSnapshot, task.
 // requestCancellation, OR thread.yield-then-resume's direct switch -- on
 // whatever goroutine currently holds the baton. Spawns lazily on first
@@ -279,14 +341,17 @@ func (th *guestThread) ready() bool {
 // baton.
 func (th *guestThread) resumeReady() error {
 	th.in.sched.unpark(th)
+	th.ctx = schedulerReentryContext(th.ctx, th.in)
 	th.parked, th.parkReady = false, nil
 	mode := resumeNormal
 	if th.cancelWake {
 		th.cancelWake, mode = false, resumeCancelled
 	}
 	if !th.spawned {
+		th.ctx = th.in.sched.parkedReentryContext(th.ctx, th.fn)
 		th.resumeCh, th.yieldCh = make(chan resumeMode), make(chan struct{})
 		th.spawned = true
+		th.in.sched.beginLiveGoroutine()
 		go th.main()
 	}
 	return th.handoff(mode)
@@ -314,6 +379,7 @@ func (th *guestThread) main() {
 			th.panicVal = r // driver re-panics; never swallow a real bug
 		}
 		th.done = true
+		th.in.sched.endLiveGoroutine()
 		th.yieldCh <- struct{}{} // final handoff; driver observes done
 	}()
 	if mode == resumeAbort {
@@ -328,22 +394,40 @@ func (th *guestThread) main() {
 // identical to stackfulTask.block, plus the activeThread seam (§5.2): cleared
 // before parking (so the resumed baton holder sees the implicit thread
 // again), restored on our own resume.
-func (th *guestThread) block(ready func() bool, cancellable bool) (cancelled bool) {
+func (th *guestThread) block(condition blockCondition, cancellable bool) (cancelled bool) {
 	if th.t.deliverPendingCancel(cancellable) { // wait_until's prologue (~404)
 		return true
 	}
-	th.parked, th.parkReady, th.cancellable = true, ready, cancellable
-	th.in.activeThread = nil
-	th.in.suspendRun()       // activeTask=nil, mayEnter=true; exclusive KEPT
+	resumeActivation, err := api.SuspendTableCaller(condition.callback, th.fn)
+	if condition.callback == nil {
+		resumeActivation, err = api.SuspendCaller(th.ctx)
+	}
+	if err != nil {
+		panic(fmt.Errorf("component/instance: suspend thread activation: %w", err))
+	}
+	th.parked, th.parkReady, th.cancellable = true, condition.ready, cancellable
+	th.parkedCaller = condition.callback
+	if th.parkedCaller != nil {
+		th.in.sched.parkedNativeThreads++
+	}
+	th.yielding = condition.yield
+	th.leaveRun()
 	th.in.sched.park(th)     // safe: we hold the baton
 	th.yieldCh <- struct{}{} // baton -> driver (or the switcher's resumeInline caller)
 	mode := <-th.resumeCh    // baton <- driver (sched.step, canceller, reaper, or a direct switch)
+	if th.parkedCaller != nil {
+		th.in.sched.parkedNativeThreads--
+		th.parkedCaller = nil
+	}
+	if resumeActivation != nil {
+		resumeActivation()
+	}
 	if mode == resumeAbort {
 		panic(errStackfulAbort)
 	}
 	th.parkReady, th.cancellable = nil, false
-	th.in.enterRun(th.t) // re-establish running brackets
-	th.in.activeThread = th
+	th.yielding = false
+	th.enterRun()
 	return mode == resumeCancelled
 }
 
@@ -351,26 +435,34 @@ func (th *guestThread) block(ready func() bool, cancellable bool) (cancelled boo
 // (definitions.py:2695-2697): call the indirect-table func with `arg`, then
 // unregister_thread (:518-525), including the last-thread-unresolved trap.
 func (th *guestThread) run() error {
-	th.in.enterRun(th.t)
-	th.in.activeThread = th
+	th.enterRun()
 	stack := []uint64{th.arg} // ft is (i32)->() or (i64)->(); no results
 	err := th.fn.CallWithStack(th.ctx, stack)
-	th.in.activeThread = nil
-	th.in.leaveRun()
+	th.leaveRun()
 	// unregister_thread (:518-525): free the table slot, decrement the
 	// owning task's live-thread count. Done unconditionally (success, guest
 	// trap, or reap-abort) -- see reapParkedGoroutines' doc for why the
 	// never-spawned reap arm must do this itself instead.
 	th.in.threads.remove(th.index)
 	th.t.liveThreads--
+	th.in.sched.endSpawnedThread()
 	if err != nil {
 		th.in.poisoned.Store(true) // guest code actually ran and trapped -- same rule as stackfulTask.run
 		return fmt.Errorf("component/instance: thread %d: %w", th.index, err)
 	}
-	if th.t.liveThreads == 0 && th.t.state != taskResolved {
-		return fmt.Errorf("component/instance: thread %d: last thread of the task exited before the task was resolved", th.index)
-	}
 	return nil
+}
+
+// Only the implicit thread can own the instance's exclusive entry flag.
+func (th *guestThread) enterRun() {
+	th.in.mayEnter = false
+	th.in.activeTask = th.t
+	th.in.activeThread = th
+}
+
+func (th *guestThread) leaveRun() {
+	th.in.activeThread = nil
+	th.in.suspendRun()
 }
 
 // currentBlocker resolves the reference's current_thread()'s suspension
@@ -406,7 +498,7 @@ func (in *Instance) currentBlocker() taskBlocker {
 // unregister tail. Covered by thread_test.go only.
 func threadIndexHostFunc(in *Instance) hostFuncDef {
 	in.syncTaskNeeded, in.mayBlockSync = true, true
-	fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
+	fn := api.GoModuleFunc(func(ctx context.Context, _ api.Module, stack []uint64) {
 		requireMayLeave(in, "thread.index")
 		// Stage D (design §4.3): a SPAWNED thread calling thread.index
 		// resolves to its OWN already-known index, not its owning task's
@@ -444,7 +536,7 @@ func threadIndexHostFunc(in *Instance) hostFuncDef {
 func threadSuspendHostFunc(in *Instance, canon binary.Canon) hostFuncDef {
 	in.syncTaskNeeded, in.mayBlockSync = true, true
 	cancellable := canon.Cancellable
-	fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
+	fn := api.GoModuleFunc(func(ctx context.Context, _ api.Module, stack []uint64) {
 		requireMayLeave(in, "thread.suspend")
 		t, blk := blockingTask(in, "thread.suspend") // sync task -> the trap suite 3 asserts
 		if blk == nil {
@@ -457,13 +549,81 @@ func threadSuspendHostFunc(in *Instance, canon binary.Canon) hostFuncDef {
 			stack[0] = 1
 			return
 		}
-		if blk.block(func() bool { return false }, cancellable) { // neverReady: suspend
+		if blk.block(blockCondition{callback: ctx}, cancellable) {
 			stack[0] = 1
 			return
 		}
 		stack[0] = 0
 	})
 	return hostFuncDef{fn: fn, params: nil, results: []api.ValueType{api.ValueTypeI32}}
+}
+
+func threadResumeLaterHostFunc(in *Instance) hostFuncDef {
+	in.syncTaskNeeded, in.mayBlockSync = true, true
+	fn := api.GoModuleFunc(func(ctx context.Context, _ api.Module, stack []uint64) {
+		requireMayLeave(in, "thread.resume-later")
+		i := api.DecodeU32(stack[0])
+		if i != 0 && int(i) < len(in.threads.slots) {
+			if marker, ok := in.threads.slots[i].(implicitThreadMarker); ok && marker.t.syncSwitchSuspended && !marker.t.syncSwitchReady {
+				marker.t.syncSwitchReady = true
+				return
+			}
+		}
+		other, ok := in.threads.getBlocker(i)
+		if !ok || !other.suspendedState() {
+			panic(fmt.Errorf("component/instance: thread.resume-later: thread %d is not suspended", i))
+		}
+		prepareThreadResume(ctx, other, false)
+		other.resumeLater()
+	})
+	return hostFuncDef{fn: fn, params: []api.ValueType{api.ValueTypeI32}}
+}
+
+func threadSuspendThenResumeHostFunc(in *Instance, canon binary.Canon) hostFuncDef {
+	in.syncTaskNeeded, in.mayBlockSync = true, true
+	cancellable := canon.Cancellable
+	fn := api.GoModuleFunc(func(ctx context.Context, _ api.Module, stack []uint64) {
+		requireMayLeave(in, "thread.suspend-then-resume")
+		i := api.DecodeU32(stack[0])
+		t := requireActiveTask(in, "thread.suspend-then-resume")
+		if in.activeThread == nil && t.syncImplicit {
+			other, ok := in.threads.getThread(i)
+			if !ok || !other.suspendedState() {
+				panic(fmt.Errorf("component/instance: thread.suspend-then-resume: thread %d is not suspended", i))
+			}
+			t.syncSwitchSuspended, t.syncSwitchReady = true, false
+			defer func() { t.syncSwitchSuspended, t.syncSwitchReady = false, false }()
+			prepareThreadResume(ctx, other, true)
+			other.ctx = in.sched.sameInvocationContext(other.ctx, true)
+			if err := other.resumeReady(); err != nil {
+				panic(err)
+			}
+			if !t.syncSwitchReady {
+				panic(fmt.Errorf("component/instance: thread.suspend-then-resume: switched thread did not resume the caller"))
+			}
+			stack[0] = 0
+			return
+		}
+		th := in.activeThread
+		if th == nil || i == 0 || int(i) >= len(in.threads.slots) {
+			panic(fmt.Errorf("component/instance: thread.suspend-then-resume: thread %d is not suspended", i))
+		}
+		marker, ok := in.threads.slots[i].(implicitThreadMarker)
+		if !ok || !marker.t.syncSwitchSuspended || marker.t.syncSwitchReady {
+			panic(fmt.Errorf("component/instance: thread.suspend-then-resume: thread %d is not suspended", i))
+		}
+		if t.deliverPendingCancel(cancellable) {
+			stack[0] = 1
+			return
+		}
+		marker.t.syncSwitchReady = true
+		if th.block(blockCondition{callback: ctx}, cancellable) {
+			stack[0] = 1
+			return
+		}
+		stack[0] = 0
+	})
+	return hostFuncDef{fn: fn, params: []api.ValueType{api.ValueTypeI32}, results: []api.ValueType{api.ValueTypeI32}}
 }
 
 // threadNewIndirectHostFunc backs thread.new-indirect (CanonKindThreadNewIndirect,
@@ -492,7 +652,40 @@ func threadNewIndirectHostFunc(
 	in *Instance, canon binary.Canon, neededTypes map[string]map[string]coreFuncSig, groupNames []string, entryName string,
 	coreTableTarget func(int) (api.Module, string, error),
 ) (hostFuncDef, error) {
-	return hostFuncDef{}, fmt.Errorf("thread.new-indirect belongs to the post-P2 async ABI and is not available in the WASI 0.2 runtime")
+	sig, ok := lookupCoreFuncSig(neededTypes, groupNames, entryName)
+	if !ok {
+		return hostFuncDef{}, fmt.Errorf("thread.new-indirect: cannot determine the consumer's core signature")
+	}
+	if len(sig.params) != 2 || sig.params[0] != api.ValueTypeI32 ||
+		(sig.params[1] != api.ValueTypeI32 && sig.params[1] != api.ValueTypeI64) ||
+		len(sig.results) != 1 || sig.results[0] != api.ValueTypeI32 {
+		return hostFuncDef{}, fmt.Errorf("thread.new-indirect: core signature must be (i32, i32|i64) -> i32")
+	}
+	tableMod, tableName, err := coreTableTarget(int(canon.TableIdx))
+	if err != nil {
+		return hostFuncDef{}, fmt.Errorf("thread.new-indirect: resolve table: %w", err)
+	}
+	argType := sig.params[1]
+	in.syncTaskNeeded, in.mayBlockSync = true, true
+	fn := api.GoModuleFunc(func(ctx context.Context, _ api.Module, stack []uint64) {
+		requireMayLeave(in, "thread.new-indirect")
+		t := requireActiveTask(in, "thread.new-indirect")
+		target, err := api.TableFunction(tableMod, tableName, uint64(uint32(stack[0])))
+		if err != nil {
+			panic(fmt.Errorf("component/instance: thread.new-indirect: %w", err))
+		}
+		def := target.Definition()
+		params, results := def.ParamTypes(), def.ResultTypes()
+		if len(params) != 1 || params[0] != argType || len(results) != 0 {
+			panic(fmt.Errorf("component/instance: thread.new-indirect: table function has the wrong type"))
+		}
+		th := &guestThread{t: t, in: in, ctx: resumableTaskContext(ctx, t), fn: target, arg: stack[1], parked: true}
+		th.index = in.threads.add(th)
+		t.liveThreads++
+		in.sched.beginSpawnedThread()
+		stack[0] = uint64(th.index)
+	})
+	return hostFuncDef{fn: fn, params: sig.params, results: sig.results}, nil
 }
 
 // threadYieldThenResumeHostFunc backs thread.yield-then-resume
@@ -516,17 +709,29 @@ func threadNewIndirectHostFunc(
 func threadYieldThenResumeHostFunc(in *Instance, canon binary.Canon) hostFuncDef {
 	in.syncTaskNeeded, in.mayBlockSync = true, true
 	cancellable := canon.Cancellable
-	fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
+	fn := api.GoModuleFunc(func(ctx context.Context, _ api.Module, stack []uint64) {
 		requireMayLeave(in, "thread.yield-then-resume")
 		i := api.DecodeU32(stack[0])
-		other, ok := in.threads.getThread(i) // trap: bad index / freed slot / an implicit-thread marker
+		other, ok := in.threads.getBlocker(i)
 		if !ok {
-			panic(fmt.Errorf("component/instance: thread.yield-then-resume: index %d is not a live spawned thread", i))
+			panic(fmt.Errorf("component/instance: thread.yield-then-resume: index %d is not a live thread", i))
 		}
 		if !other.suspendedState() { // trap_if(not other.suspended())
 			panic(fmt.Errorf("component/instance: thread.yield-then-resume: thread %d is not suspended", i))
 		}
-		t, blk := blockingTask(in, "thread.yield-then-resume") // sync task -> the sync-block trap
+		if t := in.activeTask; t != nil && t.syncImplicit && in.activeThread == nil {
+			pt, ok := other.(parkedTask)
+			if !ok {
+				panic(fmt.Errorf("component/instance: thread.yield-then-resume: thread %d cannot be resumed", i))
+			}
+			prepareThreadResume(ctx, other, true)
+			if err := pt.resumeReady(); err != nil {
+				panic(err)
+			}
+			stack[0] = 0
+			return
+		}
+		t, blk := blockingTask(in, "thread.yield-then-resume")
 		if blk == nil {
 			panic(fmt.Errorf("component/instance: thread.yield-then-resume: not supported from an unpromoted callback task"))
 		}
@@ -535,25 +740,48 @@ func threadYieldThenResumeHostFunc(in *Instance, canon binary.Canon) hostFuncDef
 			return
 		}
 
-		// Direct switch: the CURRENT goroutine (which holds the baton) acts
-		// as the temporary driver for `other` -- resumes it and blocks in the
-		// handoff until other parks or finishes. Single-runnable holds: while
-		// other runs, we are blocked in <-other.yieldCh executing nothing.
-		if err := other.resumeReady(); err != nil {
-			// other's thread func trapped while we were suspended-in-spirit:
-			// surface it here, exactly as a failing sched thunk would surface
-			// on the driver (other.run already set in.poisoned for a real
-			// guest trap).
-			panic(err)
-		}
-		// Now park SELF as ready-waiting (the "yield" half): the driver
-		// resumes us on its next step, behind any thunks/ready tasks queued
-		// meanwhile -- matching the reference's waiting-list re-entry.
-		if blk.block(func() bool { return true }, cancellable) {
+		prepareThreadResume(ctx, other, true)
+		other.resumeLater()
+		if blk.block(blockCondition{ready: func() bool { return true }, callback: ctx}, cancellable) {
 			stack[0] = 1
 			return
 		}
 		stack[0] = 0
 	})
 	return hostFuncDef{fn: fn, params: []api.ValueType{api.ValueTypeI32}, results: []api.ValueType{api.ValueTypeI32}}
+}
+
+// threadPromoteHostFunc backs thread.suspend-then-promote and
+// thread.yield-then-promote. Promotion removes a ready target from the
+// scheduler's waiting set and turns it into a suspended thread before using
+// the existing direct-switch path. If the target is not ready, the caller
+// suspends or yields without switching, matching Thread.*_then_promote in the
+// reference interpreter.
+func threadPromoteHostFunc(in *Instance, canon binary.Canon, yield bool) hostFuncDef {
+	name := "thread.suspend-then-promote"
+	park := threadSuspendHostFunc(in, canon)
+	switchTo := threadSuspendThenResumeHostFunc(in, canon)
+	if yield {
+		name = "thread.yield-then-promote"
+		park = threadYieldHostFunc(in, canon)
+		switchTo = threadYieldThenResumeHostFunc(in, canon)
+	}
+	fn := api.GoModuleFunc(func(ctx context.Context, mod api.Module, stack []uint64) {
+		requireMayLeave(in, name)
+		i := api.DecodeU32(stack[0])
+		other, ok := in.threads.getBlocker(i)
+		if !ok {
+			panic(fmt.Errorf("component/instance: %s: index %d is not a live thread", name, i))
+		}
+		if other.promoteReady() {
+			switchTo.fn.Call(ctx, mod, stack)
+			return
+		}
+		park.fn.Call(ctx, mod, stack)
+	})
+	return hostFuncDef{
+		fn:      fn,
+		params:  []api.ValueType{api.ValueTypeI32},
+		results: []api.ValueType{api.ValueTypeI32},
+	}
 }

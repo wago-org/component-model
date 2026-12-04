@@ -31,6 +31,9 @@ func validateLayoutDesc(t binary.TypeDesc, resolve Resolver, depth int, visiting
 		if ref == nil || ref.Primitive != "" {
 			return nil
 		}
+		if ref.Definition != nil {
+			return validateLayoutDesc(*ref.Definition, resolve, depth+1, visiting)
+		}
 		if ref.TypeIndex == nil {
 			return fmt.Errorf("type reference has neither primitive nor index")
 		}
@@ -52,6 +55,10 @@ func validateLayoutDesc(t binary.TypeDesc, resolve Resolver, depth int, visiting
 	}
 
 	switch desc := t.(type) {
+	case binary.MapDesc:
+		return validateMap(desc, resolve)
+	case binary.FixedLengthListDesc:
+		return validateRef(&desc.Element)
 	case binary.RecordDesc:
 		for i := range desc.Fields {
 			if err := validateRef(&desc.Fields[i].Type); err != nil {
@@ -134,8 +141,14 @@ func alignmentUnchecked(t binary.TypeDesc, resolve Resolver) (uint32, error) {
 		return alignmentPrimitive(desc.Prim)
 
 	// Composite types
-	case binary.ListDesc:
-		return alignmentList(desc, resolve)
+	case binary.ListDesc, binary.MapDesc:
+		return alignmentList()
+	case binary.FixedLengthListDesc:
+		elem, err := resolveType(&desc.Element, resolve)
+		if err != nil {
+			return 0, err
+		}
+		return alignmentUnchecked(elem, resolve)
 	case binary.RecordDesc:
 		return alignmentRecord(desc, resolve)
 	case binary.VariantDesc:
@@ -184,8 +197,22 @@ func sizeUnchecked(t binary.TypeDesc, resolve Resolver) (uint32, error) {
 		return sizePrimitive(desc.Prim)
 
 	// Composite types
-	case binary.ListDesc:
-		return sizeList(desc, resolve)
+	case binary.ListDesc, binary.MapDesc:
+		return sizeList()
+	case binary.FixedLengthListDesc:
+		elem, err := resolveType(&desc.Element, resolve)
+		if err != nil {
+			return 0, err
+		}
+		elemSize, err := sizeUnchecked(elem, resolve)
+		if err != nil {
+			return 0, err
+		}
+		size := uint64(elemSize) * uint64(desc.Length)
+		if size > math.MaxUint32 {
+			return 0, fmt.Errorf("fixed-length list size overflow: element size %d length %d", elemSize, desc.Length)
+		}
+		return uint32(size), nil
 	case binary.RecordDesc:
 		return sizeRecord(desc, resolve)
 	case binary.VariantDesc:
@@ -302,7 +329,7 @@ func sizePrimitive(prim string) (uint32, error) {
 
 // ------- Composite Types -------
 
-func alignmentList(_ binary.ListDesc, _ Resolver) (uint32, error) {
+func alignmentList() (uint32, error) {
 	// A dynamic list is represented as pointer + length; its alignment is the
 	// pointer alignment (4 bytes), independent of the element type.
 	// (spec: alignment(list) = alignment(u32) = 4.)
@@ -442,7 +469,7 @@ func alignmentResult(desc binary.ResultDesc, resolve Resolver) (uint32, error) {
 
 // ------- Size Functions -------
 
-func sizeList(_ binary.ListDesc, _ Resolver) (uint32, error) {
+func sizeList() (uint32, error) {
 	// A dynamic list is always represented as pointer + length = 8 bytes,
 	// regardless of the element type/size.
 	// (spec: size(list) = 8.)
@@ -704,6 +731,9 @@ func resolveType(ref *binary.TypeRef, resolve Resolver) (binary.TypeDesc, error)
 	}
 	if ref.Primitive != "" {
 		return binary.PrimitiveDesc{Prim: ref.Primitive}, nil
+	}
+	if ref.Definition != nil {
+		return *ref.Definition, nil
 	}
 	if ref.TypeIndex != nil {
 		if resolve == nil {

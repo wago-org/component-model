@@ -2,60 +2,23 @@ package instance
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 
+	"github.com/wago-org/component-model/internal/binary"
 	api "github.com/wago-org/component-model/internal/engine"
 	"github.com/wago-org/component-model/internal/leb128"
+	core "github.com/wago-org/wago"
 )
 
-// This file hand-encodes minimal core WebAssembly binaries for "passthrough
-// shim" modules: a module whose only job is to import a func/table/memory/
-// global from an already-instantiated real module (by its wazy-registered
-// name) and immediately re-export it, verbatim, under a (possibly different)
-// name.
-//
-// # Why this exists
-//
-// The general Component Model instantiation graph (see instantiateGraph
-// in host_import.go) regroups already-defined core items under new names via
-// "inline-export" core instances (core:instance kind 0x01) -- e.g. a real
-// guest module's own "memory" export gets re-grouped, alone, into a synthetic
-// instance that a *different* core module then imports as "env"."memory".
-//
-// wazy's public API has no way to build a *host* module (r.NewHostModuleBuilder)
-// that exports a memory, table or global: HostModuleBuilder only supports
-// Go-backed funcs (see builder.go), and api.Module has no Table() accessor at
-// all (see the "TODO: Table" note on api.Module). But per the Component
-// Model's "shared-everything" semantics, a re-grouped memory, table or global
-// MUST be the exact same underlying object as its source -- e.g. module1's
-// adapter code reads/writes offsets that module0's _start already computed,
-// through module1's own load/store instructions against an *imported* memory,
-// so a copy would silently desync the two modules' views of memory. The same
-// goes for a shared-everything dynamic library's mutable `__stack_pointer`
-// global, which every linked core module must see (and update) as one object.
-//
-// A real (non-host) core module that imports an item and exports it right
-// back, unmodified, achieves this for free: wazy's own module-linking
-// resolves such an import by sharing the underlying MemoryInstance/
-// TableInstance/GlobalInstance object (see internal/wasm/store.go's
-// resolveImports), exactly
-// like any two real wasm modules linked together. So rather than extend
-// wazy's public surface (a much larger change), this package hand-encodes the
-// (tiny, purely mechanical -- no instructions, no code section at all, since
-// every item is imported rather than locally defined) wasm bytes for exactly
-// that shape and feeds them through the existing public Runtime.InstantiateWithConfig.
-//
-// Func items could alternatively be forwarded via a Go host-module trampoline
-// (calling the source's ExportedFunction), which is behaviorally equivalent
-// for funcs (a func has no mutable identity the way memory/table do). This
-// package always uses the shim encoding for uniformity, so a single
-// mixed-sort inline-export group (e.g. real_hello's core instance 15, which
-// groups both lowered-import funcs and a shared function table) becomes one
-// module rather than being artificially split.
+// An inline core instance regroups exports from existing instances. Groups
+// used only as imports can forward the original core objects directly. A real
+// passthrough module provides the instance context for consumers that call
+// the group's exports directly or need a caller-dependent host function.
 
 // shimSort is the core:sort of one passthrough item, matching the
 // core-wasm-binary importdesc/exportdesc discriminator (funcs 0x00, tables
-// 0x01, memories 0x02, globals 0x03).
+// 0x01, memories 0x02, globals 0x03, tags 0x04).
 type shimSort byte
 
 const (
@@ -63,6 +26,7 @@ const (
 	shimSortTable  shimSort = 0x01
 	shimSortMemory shimSort = 0x02
 	shimSortGlobal shimSort = 0x03
+	shimSortTag    shimSort = 0x04
 )
 
 // shimItem is one passthrough entry: import (fromModule, fromName) and
@@ -87,6 +51,57 @@ type shimItem struct {
 	Results       []api.ValueType // Sort == shimSortFunc only
 	GlobalType    api.ValueType   // Sort == shimSortGlobal only
 	GlobalMutable bool            // Sort == shimSortGlobal only
+	TagParams     []api.ValueType // Sort == shimSortTag only
+}
+
+// Only import consumers may use a group without a native instance.
+// A core function alias can instead be lifted, used as an allocator, or passed
+// to another adapter that invokes it directly.
+func planImportGroups(comp *binary.Component) []bool {
+	for _, exported := range comp.Exports {
+		if exported.ExternType == 0 && exported.CoreSort == 0x12 {
+			return nil
+		}
+	}
+	importGroups := make([]bool, len(comp.CoreInstances))
+	for index, instance := range comp.CoreInstances {
+		importGroups[index] = instance.Kind == 0x01
+	}
+	for _, alias := range comp.Aliases {
+		if alias.Sort != 0 || alias.TargetKind != 0x01 {
+			continue
+		}
+		if alias.CoreSort == 0x12 {
+			return nil
+		}
+		if uint64(alias.InstanceIdx) < uint64(len(importGroups)) {
+			importGroups[alias.InstanceIdx] = false
+		}
+	}
+	return importGroups
+}
+
+func forwardImportGroup(ctx context.Context, r api.Runtime, items []shimItem) (api.Module, error) {
+	bindings := make([]api.ForwardedCoreExport, len(items))
+	for i, item := range items {
+		var kind core.ImportKind
+		switch item.Sort {
+		case shimSortFunc:
+			kind = core.ImportFunc
+		case shimSortMemory:
+			kind = core.ImportMemory
+		case shimSortTable:
+			kind = core.ImportTable
+		case shimSortGlobal:
+			kind = core.ImportGlobal
+		case shimSortTag:
+			kind = core.ImportTag
+		default:
+			return nil, nil
+		}
+		bindings[i] = api.ForwardedCoreExport{Kind: kind, Module: item.FromModule, Name: item.FromName, Export: item.ExportName}
+	}
+	return api.ForwardImportGroup(ctx, r, bindings)
 }
 
 // buildPassthroughShim encodes a minimal core wasm binary that imports every
@@ -129,19 +144,11 @@ type shimItem struct {
 // invariant rather than a wasm rule: the graph always names a shim's source by
 // a synthesized resolver key (coreInstanceKey / canonGroupKey / a private host
 // module name), never by a name the component chose, so "" there means the
-// caller built the item wrong. wazy's own decoder rejects an empty import
-// MODULE name (internal/wasm/module.go's validateImports, a deliberate wazero
-// carry-over -- graph.go rewrites component-supplied empty module names to
-// graphEmptyImportKey before decode for exactly that reason), so catching it
-// here yields a diagnostic that names the shim item instead of a decode error.
+// caller built the item wrong.
 func buildPassthroughShim(items []shimItem) ([]byte, error) {
-	if len(items) == 0 {
-		return nil, fmt.Errorf("component/instance: buildPassthroughShim: no items")
-	}
-
 	var typeSec, importSec, exportSec bytes.Buffer
 	var typeCount, importCount, exportCount uint32
-	var funcIdx, tableIdx, memIdx, globalIdx uint32
+	var funcIdx, tableIdx, memIdx, globalIdx, tagIdx uint32
 
 	for i, it := range items {
 		if it.FromModule == "" {
@@ -213,6 +220,24 @@ func buildPassthroughShim(items []shimItem) ([]byte, error) {
 			exportSec.Write(leb128.EncodeUint32(globalIdx))
 			exportCount++
 			globalIdx++
+
+		case shimSortTag:
+			typeIdx := typeCount
+			writeFuncType(&typeSec, it.TagParams, nil)
+			typeCount++
+
+			writeName(&importSec, it.FromModule)
+			writeName(&importSec, it.FromName)
+			importSec.WriteByte(0x04) // importdesc: tag
+			importSec.WriteByte(0x00) // tag attribute: exception
+			importSec.Write(leb128.EncodeUint32(typeIdx))
+			importCount++
+
+			writeName(&exportSec, it.ExportName)
+			exportSec.WriteByte(0x04) // exportdesc: tag
+			exportSec.Write(leb128.EncodeUint32(tagIdx))
+			exportCount++
+			tagIdx++
 
 		default:
 			return nil, fmt.Errorf("component/instance: buildPassthroughShim: item[%d] has unsupported sort %#x", i, it.Sort)

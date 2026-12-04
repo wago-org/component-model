@@ -10,25 +10,10 @@ import (
 	api "github.com/wago-org/component-model/internal/engine"
 )
 
-// This file carries the resource support for internal nested-component
-// composition (see instantiateNestedInstances in graph.go). A resource DEFINED
-// in one nested component and IMPORTED + used by a sibling must have one
-// identity across both: the same handle table, the same handle values, and --
-// when the importer drops an own<R> it received -- the DEFINER's destructor.
-//
-// The pieces, all gated behind the composition path so a flat single-component
-// instance (and every WASI guest) behaves exactly as before:
-//
-//   - A single handle table is SHARED by all composed sub-instances, so a
-//     handle minted by the definer is directly valid in the importer.
-//   - Each sub-instance carries a per-component canonicalizer (resCanon) that
-//     maps its LOCAL resource type indices to a GLOBAL id, so the definer's and
-//     importer's differing indices for one resource agree on a table tag.
-//   - A cross-component func's delegating import presents resources to the
-//     importer's host wrapper as opaque u32 (resourcesToU32FD), so the handle
-//     passes straight through without being re-minted in a foreign index space.
-//   - The definer's destructor is registered on the shared table by global id
-//     (handleTable.dtors), and canon resource.drop runs it.
+// Composed components keep separate handle tables. A resource's origin
+// identifies its defining instance and type, even when that resource appears
+// under several names. The linker translates those names to local tags and
+// binds the defining destructor wherever the resource can be dropped.
 
 // resolveDefinedResourceDtors resolves the guest destructor for every resource
 // this component DEFINES (a type-section ResourceDesc that declares a dtor func
@@ -93,7 +78,7 @@ func exportedResourceDefs(comp *binary.Component) map[string]uint32 {
 // through the instance named importName mapped to the local TypeSpace index that
 // names it (a type-sort export alias into that imported instance). That index is
 // the one the importer's own resource.drop / own<R> / borrow<R> reference.
-func importedResourceIndices(comp *binary.Component, importName string) map[string]uint32 {
+func importedResourceIndices(comp *binary.Component, importName string, nextSynthetic *uint32) map[string]uint32 {
 	var out map[string]uint32
 	for idx := range comp.TypeSpace {
 		iface, name, ok := resolveImportedResourceName(comp, uint32(idx))
@@ -107,71 +92,264 @@ func importedResourceIndices(comp *binary.Component, importName string) map[stri
 			out[name] = uint32(idx)
 		}
 	}
+	// An inline instance type keeps its resource indices in InstanceDesc's
+	// local type space rather than introducing component TypeSpace aliases.
+	// Allocate one runtime tag per canonical local resource, shared by all of
+	// its eq-bound export names and distinct across imported instances.
+	if len(out) != 0 {
+		return out
+	}
+	for _, im := range comp.Imports {
+		if im.ExternType != 0x05 || im.Name != importName {
+			continue
+		}
+		td, err := comp.ResolveType(im.ExternIndex)
+		desc, ok := td.(binary.InstanceDesc)
+		if err != nil || !ok {
+			continue
+		}
+		tags := make(map[string]uint32)
+		for name := range desc.TypeExports {
+			canonical, _, outer := desc.CanonicalResourceExport(name)
+			if outer || canonical == "" {
+				continue
+			}
+			tag, ok := tags[canonical]
+			if !ok {
+				tag = *nextSynthetic
+				*nextSynthetic++
+				tags[canonical] = tag
+			}
+			if out == nil {
+				out = make(map[string]uint32)
+			}
+			out[name] = tag
+		}
+	}
 	return out
 }
 
-// translateResourceIdxBase is where synthetic type indices for translated
-// own/borrow types start -- well above any real component type index, so the
-// custom resolver can tell a synthesized entry from a passed-through provider
-// index.
-const translateResourceIdxBase = 1 << 24
+// Forward the declared exports of an imported host interface under the child's
+// argument name. Each child still has its own resource handle table.
+func forwardHostInterface(comp *binary.Component, index uint32, members []string, outer *config, owner *Instance, source binary.Import, child *config, name string, depth int) error {
+	if depth > 64 {
+		return fmt.Errorf("host interface %q is nested too deeply", source.Name)
+	}
+	iface, ok := comp.DeclaredInstanceType(index, members)
+	if !ok {
+		return fmt.Errorf("host interface %q has no declared instance type", source.Name)
+	}
+	child.hostState = outer.hostState
+	for member := range iface.Exports {
+		if imp := outer.hostInterfaceFunc(source, member); imp != nil {
+			child.imports[mkImportKey(name, member)] = imp
+		}
+	}
+	for member := range iface.CoreModules {
+		if module, ok := outer.hostCoreModule(source, member); ok {
+			child.coreModules[mkImportKey(name, member)] = module
+		}
+	}
+	for resource := range iface.TypeExports {
+		if tag, ok := outer.hostResourceTag(source, resource); ok {
+			forwardHostResource(outer, owner, child, name, resource, tag)
+		}
+	}
+	for member := range iface.InstanceExports {
+		if err := forwardHostInterface(comp, index, append(members, member), outer, owner, source.NestedInstance(member), child, instanceExportKey(name, member), depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-// translateResourceFD returns a copy of fd with every top-level own<R>/borrow<R>
-// param and result re-pointed from the PROVIDER's resource type index to the
-// IMPORTER's (via translate, matched by name), plus a resolver that resolves the
-// rewritten types. Each translated handle becomes a fresh synthetic type index
-// backed by an own<importerIdx>/borrow<importerIdx> the returned resolver
-// serves; anything else keeps its provider ref and resolves through
-// providerResolve. The importer's host wrapper then mints/looks up the crossing
-// handle in ITS OWN table under ITS OWN resource index -- consistent with the
-// importer's resource.drop and with per-instance handle numbering.
+func forwardHostResource(outer *config, owner *Instance, child *config, iface, resource string, tag uint32) {
+	bindResourceName(child, iface, resource, tag)
+	origin, ok := outer.resourceOrigin[tag]
+	if !ok {
+		origin = resourceIdentity{def: owner, tag: tag}
+	}
+	child.resourceOrigin[tag] = origin
+	if drop := outer.hostResDtors[tag]; drop != nil {
+		child.hostResDtors[tag] = drop
+	}
+}
+
+func bindResourceName(child *config, iface, resource string, tag uint32) {
+	if child.resourceTags == nil {
+		child.resourceTags = make(map[importKey]uint32)
+	}
+	child.resourceTags[mkImportKey(iface, resource)] = tag
+}
+
+func bindGuestResourceName(child *config, iface, resource string, origin resourceIdentity, nextTag *uint32) {
+	tag, exists := resourceTagForOrigin(child.resourceOrigin, origin)
+	if !exists {
+		tag = *nextTag
+		*nextTag++
+		bindResourceOrigin(child, tag, origin)
+	}
+	bindResourceName(child, iface, resource, tag)
+}
+
+func forwardRegisteredResource(owner *Instance, child *config, iface, resource string, tag uint32, nextTag *uint32) {
+	origin := owner.originOf(tag)
+	if origin.isGuestDefinition() {
+		bindGuestResourceName(child, iface, resource, origin, nextTag)
+	} else {
+		forwardHostResource(owner.hostResourceConfig, owner, child, iface, resource, tag)
+	}
+}
+
+// Find the instantiated component and imported interface behind an aliased
+// instance export. Guest resources need a tag in the new consumer's table.
+func forwardReexportedResources(comp *binary.Component, instances map[int]*Instance, index uint32, owner *Instance, child *config, name string, nextTag *uint32, depth int) bool {
+	if depth >= 64 {
+		return false
+	}
+	if owner != nil && forwardDeclaredResources(comp, index, nil, owner, child, name, nextTag, depth) {
+		return true
+	}
+	if uint64(index) >= uint64(len(comp.ComponentInstanceSpace)) {
+		return false
+	}
+	entry := comp.ComponentInstanceSpace[index]
+	switch entry.Kind {
+	case binary.ComponentInstanceFromDefinition:
+		if owner == nil || uint64(entry.Instance) >= uint64(len(comp.Instances)) {
+			break
+		}
+		inline := comp.Instances[entry.Instance]
+		if inline.Kind != 0x01 {
+			break
+		}
+		for _, member := range inline.Exports {
+			switch member.Sort {
+			case 0x03: // type
+				if tag, ok := registeredResourceTag(comp, owner.hostResourceConfig, member.SortIdx, 0); ok {
+					forwardRegisteredResource(owner, child, name, member.Name, tag, nextTag)
+					continue
+				}
+				origin, found := siblingResourceOrigin(comp, instances, member.SortIdx)
+				if !found {
+					origin = owner.originOf(owner.canonTag(member.SortIdx))
+				}
+				if origin.isGuestDefinition() {
+					bindGuestResourceName(child, name, member.Name, origin, nextTag)
+				}
+			case 0x05: // instance
+				memberPath := instanceExportKey(name, member.Name)
+				forwardReexportedResources(comp, instances, member.SortIdx, owner, child, memberPath, nextTag, depth+1)
+			}
+		}
+		return true
+	case binary.ComponentInstanceFromExport:
+		if uint64(entry.Export) < uint64(len(comp.Exports)) {
+			return forwardReexportedResources(comp, instances, comp.Exports[entry.Export].ExternIndex, owner, child, name, nextTag, depth+1)
+		}
+	case binary.ComponentInstanceFromAlias:
+		if uint64(entry.Alias) >= uint64(len(comp.Aliases)) {
+			break
+		}
+		alias := comp.Aliases[entry.Alias]
+		if alias.Sort != 0x05 || alias.TargetKind != 0x00 {
+			break
+		}
+		source := runtimeNestedInstance(comp, instances, alias.InstanceIdx, depth+1)
+		if source == nil || source.comp == nil {
+			break
+		}
+		for _, exp := range source.comp.Exports {
+			if exp.Name == alias.Name && exp.ExternType == 0x05 {
+				return forwardReexportedResources(source.comp, source.instanceChildren, exp.ExternIndex, source, child, name, nextTag, depth+1)
+			}
+		}
+	}
+	return false
+}
+
+func forwardDeclaredResources(comp *binary.Component, index uint32, members []string, owner *Instance, child *config, name string, nextTag *uint32, depth int) bool {
+	if depth >= 64 {
+		return false
+	}
+	iface, ok := comp.DeclaredInstanceType(index, members)
+	if !ok {
+		return false
+	}
+	source := owner.hostResourceConfig
+	if source == nil {
+		return true
+	}
+	for member := range iface.TypeExports {
+		resource, ok := comp.DeclaredResourceExportAt(index, members, member)
+		if ok {
+			if tag, ok := declaredResourceTag(comp, source, resource, 0); ok {
+				forwardRegisteredResource(owner, child, name, member, tag, nextTag)
+			}
+		}
+	}
+	for member := range iface.InstanceExports {
+		memberPath := instanceExportKey(name, member)
+		forwardDeclaredResources(comp, index, append(members, member), owner, child, memberPath, nextTag, depth+1)
+	}
+	return true
+}
+
+// translateResourceFD re-points resource handles in the provider's signature
+// to the consumer's tags. Composite values keep their original ABI layout.
 func translateResourceFD(fd binary.FuncDesc, providerResolve abi.Resolver, translate func(uint32) (uint32, bool)) (binary.FuncDesc, abi.Resolver) {
-	synth := map[uint32]binary.TypeDesc{}
-	next := uint32(translateResourceIdxBase)
-	tr := func(ref binary.TypeRef) binary.TypeRef {
+	var rewrite func(binary.TypeRef, int) binary.TypeRef
+	rewriteType := func(ref binary.TypeRef, depth int) binary.TypeRef {
 		td, err := resolveTypeRef(&ref, providerResolve)
 		if err != nil {
 			return ref
 		}
-		var desc binary.TypeDesc
 		switch d := td.(type) {
 		case binary.OwnDesc:
-			if dIdx, ok := translate(d.ResourceType); ok {
-				desc = binary.OwnDesc{ResourceType: dIdx}
+			if tag, ok := translate(d.ResourceType); ok && tag != d.ResourceType {
+				translated := binary.TypeDesc(binary.OwnDesc{ResourceType: tag})
+				return binary.TypeRef{Definition: &translated}
 			}
 		case binary.BorrowDesc:
-			if dIdx, ok := translate(d.ResourceType); ok {
-				desc = binary.BorrowDesc{ResourceType: dIdx}
+			if tag, ok := translate(d.ResourceType); ok && tag != d.ResourceType {
+				translated := binary.TypeDesc(binary.BorrowDesc{ResourceType: tag})
+				return binary.TypeRef{Definition: &translated}
+			}
+		case binary.StreamDesc, binary.FutureDesc:
+			// These endpoints carry their own element type and resolver.
+		default:
+			changed := false
+			mapped := binary.MapTypeReferences(td, func(child binary.TypeRef) binary.TypeRef {
+				next := rewrite(child, depth+1)
+				changed = changed || next != child
+				return next
+			})
+			if changed {
+				return binary.TypeRef{Definition: &mapped}
 			}
 		}
-		if desc == nil {
+		return ref
+	}
+	cache := make(map[uint32]binary.TypeRef)
+	rewrite = func(ref binary.TypeRef, depth int) binary.TypeRef {
+		if depth > maxResourceWalkDepth {
 			return ref
 		}
-		idx := next
-		next++
-		synth[idx] = desc
-		return binary.TypeRef{TypeIndex: &idx}
-	}
-	out := binary.FuncDesc{Params: make([]binary.FuncParam, len(fd.Params))}
-	for i, p := range fd.Params {
-		out.Params[i] = binary.FuncParam{Name: p.Name, Type: tr(p.Type)}
-	}
-	if fd.Results.Unnamed != nil {
-		r := tr(*fd.Results.Unnamed)
-		out.Results.Unnamed = &r
-	} else if len(fd.Results.Named) > 0 {
-		out.Results.Named = make([]binary.FuncResult, len(fd.Results.Named))
-		for i, r := range fd.Results.Named {
-			out.Results.Named[i] = binary.FuncResult{Name: r.Name, Type: tr(r.Type)}
+		if ref.TypeIndex == nil {
+			return rewriteType(ref, depth)
 		}
-	}
-	resolve := func(idx uint32) binary.TypeDesc {
-		if d, ok := synth[idx]; ok {
-			return d
+		index := *ref.TypeIndex
+		if mapped, ok := cache[index]; ok {
+			return mapped
 		}
-		return providerResolve(idx)
+		mapped := rewriteType(ref, depth)
+		cache[index] = mapped
+		return mapped
 	}
-	return out, resolve
+	out := binary.MapTypeReferences(fd, func(ref binary.TypeRef) binary.TypeRef {
+		return rewrite(ref, 0)
+	})
+	return out.(binary.FuncDesc), providerResolve
 }
 
 // outerFuncArgImport resolves a `(with "x" (func N))` component instantiate-
@@ -179,12 +357,12 @@ func translateResourceFD(fd binary.FuncDesc, providerResolve abi.Resolver, trans
 // 0x00 "export") into a component instance, and the component-instance index
 // space it's aliased against is combined -- top-level imported instances
 // first, then comp.Instances (the same space numImported/byIdx use; see
-// instantiateNestedInstances' doc). Two cases fall out of al.InstanceIdx
+// linkNestedGraph' doc). Two cases fall out of al.InstanceIdx
 // against numImported:
 //
 //   - < numImported: a genuine host import (e.g. the host's
 //     [constructor]resource1), whose Go implementation the caller registered
-//     via WithImport -- resolved via importInterfaceName exactly as before.
+//     via WithImport -- resolved via importedInterface exactly as before.
 //   - >= numImported: a single named export of an earlier sibling nested
 //     component instance (byIdx[InstanceIdx]) -- the async .wast suites'
 //     multi-nested-component composition shape uses this to feed one
@@ -202,13 +380,37 @@ func translateResourceFD(fd binary.FuncDesc, providerResolve abi.Resolver, trans
 // built exactly like a real export would be (bindFuncExportGraph doesn't
 // care whether funcIdx is reached via comp.Exports or an instantiate-arg),
 // then delegated to precisely like a sibling's export -- the outer's own
-// core func is always ready here (instantiateNestedInstances, this func's
+// core func is always ready here (nestedGraphConfig, this func's
 // only caller, runs after the core-instance loop that builds it).
-func outerFuncArgImport(comp *binary.Component, cfg *config, in *Instance, byIdx map[int]*Instance, funcIdx uint32, componentFunc func(uint32) (bool, int, aliasTarget, error), coreFuncTarget func(int) (api.Module, string, error), resolve abi.Resolver) (*hostImport, error) {
+func outerFuncArgImport(comp *binary.Component, cfg, consumer *config, in *Instance, byIdx map[int]*Instance, funcIdx uint32, componentFunc func(uint32) (bool, int, aliasTarget, error), coreFuncTarget func(int) (api.Module, string, error), liftMemory func(int) (api.Memory, error), resolve abi.Resolver) (*hostImport, error) {
+	for depth := 0; ; depth++ {
+		if depth == 64 {
+			return nil, fmt.Errorf("func arg index %d: re-export chain exceeds depth 64", funcIdx)
+		}
+		target, forwarded := forwardedShimFunction(comp, byIdx, funcIdx)
+		if !forwarded {
+			break
+		}
+		funcIdx = target
+	}
 	if int(funcIdx) >= len(comp.ComponentFuncSpace) {
 		return nil, fmt.Errorf("func arg index %d out of range of the component func index space", funcIdx)
 	}
 	e := comp.ComponentFuncSpace[funcIdx]
+	if e.Kind == binary.ComponentFuncFromImport {
+		if uint64(e.Import) >= uint64(len(comp.Imports)) {
+			return nil, fmt.Errorf("func arg index %d import %d out of range", funcIdx, e.Import)
+		}
+		im := comp.Imports[e.Import]
+		if im.ExternType != 0x01 {
+			return nil, fmt.Errorf("func arg index %d import %q is not a func", funcIdx, im.Name)
+		}
+		hi := cfg.imports[mkImportKey(im.Name, "")]
+		if hi == nil {
+			return nil, fmt.Errorf("func arg index %d import %q is not configured", funcIdx, im.Name)
+		}
+		return hi, nil
+	}
 	if e.Kind != binary.ComponentFuncFromAlias {
 		isLift, _, _, ferr := componentFunc(funcIdx)
 		if ferr != nil {
@@ -218,7 +420,7 @@ func outerFuncArgImport(comp *binary.Component, cfg *config, in *Instance, byIdx
 			return nil, fmt.Errorf("func arg index %d is not an instance-export alias", funcIdx)
 		}
 		diagName := fmt.Sprintf("$%d", funcIdx)
-		be, berr := bindFuncExportGraph(comp, funcIdx, componentFunc, coreFuncTarget, resolve, diagName, cfg.compileCache, nil)
+		be, berr := bindFuncExportGraph(comp, cfg, funcIdx, componentFunc, coreFuncTarget, liftMemory, resolve, diagName, cfg.compileCache, nil)
 		if berr != nil {
 			return nil, fmt.Errorf("func arg index %d: %w", funcIdx, berr)
 		}
@@ -243,7 +445,7 @@ func outerFuncArgImport(comp *binary.Component, cfg *config, in *Instance, byIdx
 	}
 	// A LOCAL instance definition names a sibling nested instantiation;
 	// anything else is an imported instance, resolved through
-	// importInterfaceName below. Resolved through the true component instance
+	// importedInterface below. Resolved through the true component instance
 	// index space (see componentInstanceDef), not numImported arithmetic,
 	// since an interleaved instance export shifts every later definition.
 	if _, isLocal := componentInstanceDef(comp, al.InstanceIdx); isLocal {
@@ -255,25 +457,87 @@ func outerFuncArgImport(comp *binary.Component, cfg *config, in *Instance, byIdx
 		if !ok {
 			return nil, fmt.Errorf("func arg index %d: sibling component instance %d has no export %q", funcIdx, al.InstanceIdx, al.Name)
 		}
-		// No resource-type wiring for a bare (non-instance) func arg -- a
-		// resource crossing this boundary would need its own `(with "r"
-		// (type ...))` arg, handled by the arg.Sort == 0x03 case alongside
-		// this one; provToImp is only consulted when the func signature
-		// itself has an own<R>/borrow<R> param or result.
-		provToImp := func(uint32) (uint32, bool) { return 0, false }
+		provToImp := func(index uint32) (uint32, bool) {
+			return resourceTagForOrigin(consumer.resourceOrigin, sib.originOf(sib.canonTag(index)))
+		}
 		hi := delegatingHostImport(sib, al.Name, be, provToImp)
 		hi.asyncTarget = &guestAsyncTarget{sub: sib, be: be, exportName: al.Name, provToImp: provToImp}
 		return hi, nil
 	}
-	iface, err := importInterfaceName(comp, al.InstanceIdx)
+	iface, err := importedInterface(comp, al.InstanceIdx)
 	if err != nil {
 		return nil, err
 	}
-	hi, ok := cfg.imports[mkImportKey(iface, al.Name)]
-	if !ok {
-		return nil, fmt.Errorf("no host import registered for %q %q", iface, al.Name)
+	hi := cfg.hostInterfaceFunc(iface, al.Name)
+	if hi == nil {
+		return nil, fmt.Errorf("no host import registered for %q %q", iface.Name, al.Name)
 	}
 	return hi, nil
+}
+
+// Pure re-export shims have no runtime instance. Follow their function
+// arguments to the original binding in the enclosing component.
+func forwardedShimFunction(comp *binary.Component, byIdx map[int]*Instance, index uint32) (uint32, bool) {
+	if uint64(index) >= uint64(len(comp.ComponentFuncSpace)) {
+		return 0, false
+	}
+	entry := comp.ComponentFuncSpace[index]
+	if entry.Kind == binary.ComponentFuncFromExport && uint64(entry.Export) < uint64(len(comp.Exports)) {
+		return comp.Exports[entry.Export].ExternIndex, true
+	}
+	if entry.Kind != binary.ComponentFuncFromAlias || uint64(entry.Alias) >= uint64(len(comp.Aliases)) {
+		return 0, false
+	}
+	alias := comp.Aliases[entry.Alias]
+	if alias.Sort != 0x01 || alias.TargetKind != 0x00 || byIdx[int(alias.InstanceIdx)] != nil {
+		return 0, false
+	}
+	local, ok := componentInstanceDef(comp, alias.InstanceIdx)
+	if !ok || local >= len(comp.Instances) {
+		return 0, false
+	}
+	inst := comp.Instances[local]
+	if inst.Kind != 0x00 {
+		return 0, false
+	}
+	shim, ok := comp.ResolveComponentDefinition(inst.ComponentIdx)
+	if !ok || validateShimComponent(shim) != nil {
+		return 0, false
+	}
+	for _, export := range shim.Exports {
+		if export.Name != alias.Name || export.ExternType != 0x01 {
+			continue
+		}
+		importName, ok := directShimFuncImport(shim, export.ExternIndex)
+		if ok {
+			for _, arg := range inst.Args {
+				if arg.Name == importName && arg.Sort == 0x01 {
+					return arg.SortIdx, true
+				}
+			}
+		}
+		break
+	}
+	return 0, false
+}
+
+func directShimFuncImport(shim *binary.Component, index uint32) (string, bool) {
+	for depth := 0; depth < 64 && uint64(index) < uint64(len(shim.ComponentFuncSpace)); depth++ {
+		entry := shim.ComponentFuncSpace[index]
+		switch entry.Kind {
+		case binary.ComponentFuncFromImport:
+			if uint64(entry.Import) < uint64(len(shim.Imports)) {
+				return shim.Imports[entry.Import].Name, true
+			}
+		case binary.ComponentFuncFromExport:
+			if uint64(entry.Export) < uint64(len(shim.Exports)) {
+				index = shim.Exports[entry.Export].ExternIndex
+				continue
+			}
+		}
+		break
+	}
+	return "", false
 }
 
 // pendingSiblingDelegate is one entry of cfg.pendingDelegates -- see that
@@ -355,7 +619,7 @@ func resolveStaticExportFuncDesc(comp *binary.Component, name string) (binary.Fu
 // them only at actual GUEST CALL time, always provably after this instance
 // finishes instantiating (a guest call can only happen once Instantiate has
 // returned a live *Instance to the caller) -- so resolving tgt in between
-// (instantiateGraph, right after instantiateNestedInstances) is always in
+// (bindGraphExports, after the children link) is always in
 // time. Otherwise identical to delegatingHostImport -- see its doc for the
 // resource-crossing/borrow-scope rationale, unchanged here.
 func delegatingHostImportDeferred(tgt *guestAsyncTarget, fd binary.FuncDesc, resolve abi.Resolver) *hostImport {
@@ -368,7 +632,7 @@ func delegatingHostImportDeferred(tgt *guestAsyncTarget, fd binary.FuncDesc, res
 	}
 	hasBorrowParam := false
 	for _, d := range paramDescs {
-		if _, ok := d.(binary.BorrowDesc); ok {
+		if typeContainsHandle(d, resolve, 0, borrowedResource) {
 			hasBorrowParam = true
 			break
 		}
@@ -376,20 +640,16 @@ func delegatingHostImportDeferred(tgt *guestAsyncTarget, fd binary.FuncDesc, res
 	return &hostImport{
 		fn: func(ctx context.Context, args []abi.Value) ([]abi.Value, error) {
 			sub, be, exportName := tgt.sub, tgt.be, tgt.exportName
+			if be.home != nil {
+				sub = be.home
+			}
 			var scope *task
 			if hasBorrowParam {
 				scope = &task{inst: sub}
 			}
-			in := make([]abi.Value, len(args))
-			for i, a := range args {
-				var err error
-				if i < len(paramDescs) {
-					a, err = repToProviderHandle(sub, paramDescs[i], a, scope)
-					if err != nil {
-						return nil, err
-					}
-				}
-				in[i] = a
+			in, err := mapArgsToProvider(sub, paramDescs, resolve, args, scope)
+			if err != nil {
+				return nil, err
 			}
 			out, err := sub.invoke(ctx, be, exportName, in)
 			if err != nil {
@@ -400,7 +660,7 @@ func delegatingHostImportDeferred(tgt *guestAsyncTarget, fd binary.FuncDesc, res
 			}
 			for i := range out {
 				if i < len(resDescs) {
-					if out[i], err = providerHandleToRep(sub, resDescs[i], out[i]); err != nil {
+					if out[i], err = providerResultToImport(sub, be, resDescs[i], out[i]); err != nil {
 						return nil, err
 					}
 				}
@@ -411,6 +671,46 @@ func delegatingHostImportDeferred(tgt *guestAsyncTarget, fd binary.FuncDesc, res
 		customResolve: importerResolve,
 		asyncTarget:   tgt,
 	}
+}
+
+// mapArgsToProvider lowers arguments into a sibling's table. It rolls back
+// scoped borrows if lowering fails before the sibling starts.
+func mapArgsToProvider(sub *Instance, paramDescs []binary.TypeDesc, resolve abi.Resolver, args []abi.Value, scope *task) ([]abi.Value, error) {
+	out, err := lowerArgsToProvider(sub, paramDescs, resolve, args, scope)
+	if err != nil && scope != nil && scope.numBorrows != 0 {
+		sub.resources.discardUnenteredBorrows(scope)
+	}
+	return out, err
+}
+
+func lowerArgsToProvider(sub *Instance, paramDescs []binary.TypeDesc, resolve abi.Resolver, args []abi.Value, scope *task) ([]abi.Value, error) {
+	out := make([]abi.Value, len(args))
+	var source *handleTable
+	lower := func(value abi.Value, desc binary.TypeDesc, _ int) (abi.Value, error) {
+		if own, ok := value.(pendingOwnedArg); ok {
+			if source != nil && source != own.source {
+				return nil, fmt.Errorf("owned arguments must come from the same instance")
+			}
+			source = own.source
+			return own, nil
+		}
+		return repToProviderHandle(sub, desc, value, scope)
+	}
+	for i, a := range args {
+		if i < len(paramDescs) {
+			var err error
+			if a, err = walkHandleValue(a, paramDescs[i], resolve, lower, 0); err != nil {
+				return nil, err
+			}
+		}
+		out[i] = a
+	}
+	if source != nil {
+		if err := transferOwnedArgs(source, sub, paramDescs, resolve, out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // importedTypeIndex returns the TypeSpace index of a component's top-level type
@@ -424,6 +724,87 @@ func importedTypeIndex(comp *binary.Component, importName string) (uint32, bool)
 		}
 		if im := comp.Imports[e.Import]; im.Name == importName && im.ExternType == 0x03 {
 			return uint32(idx), true
+		}
+	}
+	return 0, false
+}
+
+// Bind type arguments before the functions that use them. A guest resource's
+// identity includes its defining instance, so two instances with the same
+// local type index still receive distinct tags in the consumer's handle table.
+func bindResourceTypeArguments(comp *binary.Component, cfg *config, instances map[int]*Instance, nested *binary.Component, child *config, inst *binary.Instance) {
+	var tags map[uint32]uint32
+	for _, arg := range inst.Args {
+		if arg.Sort != 0x03 {
+			continue
+		}
+		idx, ok := importedTypeIndex(nested, arg.Name)
+		if !ok {
+			continue
+		}
+		idx = nested.ResourceDefIndex(idx)
+		tag := resourceTag(comp, cfg, arg.SortIdx)
+		if origin, ok := siblingResourceOrigin(comp, instances, arg.SortIdx); ok {
+			tag = idx
+			if existing, found := resourceTagForOrigin(child.resourceOrigin, origin); found {
+				tag = existing
+			}
+			bindResourceOrigin(child, tag, origin)
+		} else {
+			if origin, ok := cfg.resourceOrigin[tag]; ok {
+				child.resourceOrigin[tag] = origin
+			}
+			if dtor := cfg.importedResDtors[tag]; dtor != nil {
+				child.importedResDtors[tag] = dtor
+			}
+			if dtor := cfg.hostResDtors[tag]; dtor != nil {
+				child.hostResDtors[tag] = dtor
+			}
+		}
+		if tags == nil {
+			tags = make(map[uint32]uint32)
+		}
+		tags[idx] = tag
+	}
+	if len(tags) != 0 {
+		child.resCanon = func(index uint32) uint32 {
+			index = nested.ResourceDefIndex(index)
+			if tag, ok := tags[index]; ok {
+				return tag
+			}
+			return index
+		}
+	}
+}
+
+func bindResourceOrigin(child *config, tag uint32, origin resourceIdentity) {
+	child.resourceOrigin[tag] = origin
+	if dtor := origin.def.resourceDtors[origin.tag]; dtor != nil {
+		child.importedResDtors[tag] = dtor
+	} else if source := origin.def.hostResourceConfig; source != nil && source.hostResDtors[origin.tag] != nil {
+		child.hostResDtors[tag] = source.hostResDtors[origin.tag]
+	}
+}
+
+func siblingResourceOrigin(comp *binary.Component, instances map[int]*Instance, index uint32) (resourceIdentity, bool) {
+	alias, ok := resourceExportAlias(comp, comp.ResourceDefIndex(index))
+	if !ok {
+		return resourceIdentity{}, false
+	}
+	provider := runtimeNestedInstance(comp, instances, alias.InstanceIdx, 0)
+	if provider == nil || provider.comp == nil {
+		return resourceIdentity{}, false
+	}
+	if def, ok := exportedResourceDefs(provider.comp)[alias.Name]; ok {
+		return provider.originOf(provider.canonTag(def)), true
+	}
+	return resourceIdentity{}, false
+}
+
+func resourceTagForOrigin(origins map[uint32]resourceIdentity, origin resourceIdentity) (uint32, bool) {
+	for tag, candidate := range origins {
+		if candidate == origin {
+			return tag, true
 		}
 	}
 	return 0, false
@@ -449,6 +830,19 @@ type resourceIdentity struct {
 	tag uint32
 }
 
+func (r resourceIdentity) isGuestDefinition() bool {
+	if r.def == nil || r.def.comp == nil || uint64(r.tag) >= uint64(len(r.def.comp.TypeSpace)) {
+		return false
+	}
+	comp := r.def.comp
+	if comp.TypeSpace[r.tag].Kind != binary.TypeSpaceDef {
+		return false
+	}
+	desc, err := comp.ResolveType(r.tag)
+	_, resource := desc.(binary.ResourceDesc)
+	return err == nil && resource
+}
+
 // originOf resolves tag (already canonicalized via in.canonTag) to its
 // resourceIdentity: the entry in in.resourceOrigin if this instance received
 // the resource through a composition arg, else tag is self-defining (in
@@ -462,33 +856,106 @@ func (in *Instance) originOf(tag uint32) resourceIdentity {
 	return resourceIdentity{def: in, tag: tag}
 }
 
-// elemTypesCompatible compares a stream/future element type carried by two
-// (possibly different) instances -- Feature 3, docs/component-model-async-
-// final3-fable.md §3.3. aIn/bIn are the instances whose resolver/TypeSpace a/b's
-// type indices are relative to (nil for a host-created stream/future).
-//
-// A plain reflect.DeepEqual on the two binary.TypeDesc values is WRONG for an
-// own<R> element the moment R crosses an instance boundary: composition
-// (aliasing, re-exporting) gives the SAME underlying resource a different
-// LOCAL TypeSpace index on every instance that names it (a producer's own
-// $R vs. a consumer's imported alias of it -- see passing-resources.wast),
-// so aIn's OwnDesc{ResourceType: 3} and bIn's OwnDesc{ResourceType: 7} can
-// name the identical resource despite unequal raw indices.
-//
-// Only own<R> needs this: stream_builtins.go's resolveStreamOrFutureElem
-// bind-time ceiling already guarantees every OTHER element shape reaching
-// this compare is entirely handle-free (borrow is rejected anywhere in the
-// element; own is rejected below the top level), so DeepEqual is always
-// correct for them regardless of which instance defined them -- a
-// non-resource type's shape carries no instance-local index that
-// composition can rename.
-func elemTypesCompatible(aIn *Instance, a binary.TypeDesc, bIn *Instance, b binary.TypeDesc) bool {
-	ao, aOk := a.(binary.OwnDesc)
-	bo, bOk := b.(binary.OwnDesc)
-	if aOk && bOk && aIn != nil && bIn != nil {
-		return aIn.originOf(aIn.canonTag(ao.ResourceType)) == bIn.originOf(bIn.canonTag(bo.ResourceType))
+// elemTypesCompatible compares both structural value types and resource
+// identities. Type indices are local to the instance that declared them.
+func elemTypesCompatible(aIn *Instance, aResolve abi.Resolver, a binary.TypeDesc, bIn *Instance, b binary.TypeDesc) bool {
+	return elemTypesCompatibleWithResolvers(aIn, aResolve, a, bIn, nil, b)
+}
+
+func elemTypesCompatibleWithResolvers(aIn *Instance, aResolve abi.Resolver, a binary.TypeDesc, bIn *Instance, bResolve abi.Resolver, b binary.TypeDesc) bool {
+	if aResolve == nil && aIn != nil {
+		aResolve = aIn.resolve
 	}
-	return reflect.DeepEqual(a, b)
+	if bResolve == nil && bIn != nil {
+		bResolve = bIn.resolve
+	}
+	return equalElementTypes(aIn, aResolve, a, bIn, bResolve, b, 0)
+}
+
+func equalElementTypes(aIn *Instance, aResolve abi.Resolver, a binary.TypeDesc, bIn *Instance, bResolve abi.Resolver, b binary.TypeDesc, depth int) bool {
+	if depth > maxResourceWalkDepth {
+		return false
+	}
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if a.Kind() != b.Kind() {
+		return false
+	}
+	equal := func(ar, br *binary.TypeRef) bool {
+		if ar == nil || br == nil {
+			return ar == nil && br == nil
+		}
+		at, err := resolveTypeRef(ar, aResolve)
+		if err != nil {
+			return false
+		}
+		bt, err := resolveTypeRef(br, bResolve)
+		return err == nil && equalElementTypes(aIn, aResolve, at, bIn, bResolve, bt, depth+1)
+	}
+	switch ad := a.(type) {
+	case binary.PrimitiveDesc:
+		bd, ok := b.(binary.PrimitiveDesc)
+		return ok && ad == bd
+	case binary.OwnDesc:
+		bd := b.(binary.OwnDesc)
+		return aIn != nil && bIn != nil &&
+			aIn.originOf(aIn.canonTag(ad.ResourceType)) == bIn.originOf(bIn.canonTag(bd.ResourceType))
+	case binary.ListDesc:
+		bd := b.(binary.ListDesc)
+		return equal(&ad.Element, &bd.Element)
+	case binary.FixedLengthListDesc:
+		bd := b.(binary.FixedLengthListDesc)
+		return ad.Length == bd.Length && equal(&ad.Element, &bd.Element)
+	case binary.MapDesc:
+		bd := b.(binary.MapDesc)
+		return equal(&ad.Key, &bd.Key) && equal(&ad.Value, &bd.Value)
+	case binary.OptionDesc:
+		bd := b.(binary.OptionDesc)
+		return equal(&ad.Element, &bd.Element)
+	case binary.ResultDesc:
+		bd := b.(binary.ResultDesc)
+		return equal(ad.Ok, bd.Ok) && equal(ad.Err, bd.Err)
+	case binary.TupleDesc:
+		bd := b.(binary.TupleDesc)
+		if len(ad.Elements) != len(bd.Elements) {
+			return false
+		}
+		for i := range ad.Elements {
+			if !equal(&ad.Elements[i], &bd.Elements[i]) {
+				return false
+			}
+		}
+		return true
+	case binary.RecordDesc:
+		bd := b.(binary.RecordDesc)
+		if len(ad.Fields) != len(bd.Fields) {
+			return false
+		}
+		for i, f := range ad.Fields {
+			if f.Name != bd.Fields[i].Name || !equal(&f.Type, &bd.Fields[i].Type) {
+				return false
+			}
+		}
+		return true
+	case binary.VariantDesc:
+		bd := b.(binary.VariantDesc)
+		if len(ad.Cases) != len(bd.Cases) {
+			return false
+		}
+		for i, c := range ad.Cases {
+			if c.Name != bd.Cases[i].Name || !equal(c.Type, bd.Cases[i].Type) {
+				return false
+			}
+		}
+		return true
+	case binary.StreamDesc:
+		return equal(ad.Element, b.(binary.StreamDesc).Element)
+	case binary.FutureDesc:
+		return equal(ad.Element, b.(binary.FutureDesc).Element)
+	default:
+		return reflect.DeepEqual(a, b)
+	}
 }
 
 // repToProviderHandle mints, in the provider's own table, the handle its
@@ -530,7 +997,7 @@ func repToProviderHandle(sub *Instance, desc binary.TypeDesc, v abi.Value, scope
 		if !ok {
 			return nil, fmt.Errorf("delegated own<%d> arg: expected a uint32 rep, got %T", d.ResourceType, v)
 		}
-		return sub.resources.NewOwn(sub.canonTag(d.ResourceType), rep), nil
+		return sub.resources.TryNewOwn(sub.canonTag(d.ResourceType), rep)
 	case binary.BorrowDesc:
 		rep, ok := v.(uint32)
 		if !ok {
@@ -542,9 +1009,9 @@ func repToProviderHandle(sub *Instance, desc binary.TypeDesc, v abi.Value, scope
 			return alreadyProviderRep(rep), nil
 		}
 		if scope != nil {
-			return sub.resources.NewBorrowScoped(tag, rep, scope), nil
+			return sub.resources.NewBorrowScoped(tag, rep, scope)
 		}
-		return sub.resources.NewBorrow(tag, rep), nil
+		return sub.resources.TryNewBorrow(tag, rep)
 
 	case binary.StreamDesc:
 		// Unlike own/borrow above, a stream<T> arg is NOT minted into the
@@ -586,6 +1053,23 @@ func repToProviderHandle(sub *Instance, desc binary.TypeDesc, v abi.Value, scope
 	}
 }
 
+// providerResultToImport transfers readable async ends out of the provider
+// table. Resource handles nested alongside them still follow the existing
+// resource-transfer path and must retain their original indices here.
+func providerResultToImport(sub *Instance, be *boundExport, desc binary.TypeDesc, value abi.Value) (abi.Value, error) {
+	if !be.resultNestedAsync {
+		return providerHandleToRep(sub, desc, value)
+	}
+	return walkHandleValue(value, desc, be.resolve, func(value abi.Value, desc binary.TypeDesc, _ int) (abi.Value, error) {
+		switch desc.(type) {
+		case binary.StreamDesc, binary.FutureDesc, binary.PrimitiveDesc:
+			return providerHandleToRep(sub, desc, value)
+		default:
+			return value, nil
+		}
+	}, 0)
+}
+
 // providerHandleToRep reduces an own<R>/borrow<R> result the provider returned
 // (a handle in ITS table) back to the rep, for the importer's host wrapper to
 // lower into the importer's own table (lower_own/lower_borrow). own consumes the
@@ -618,7 +1102,7 @@ func providerHandleToRep(sub *Instance, desc binary.TypeDesc, v abi.Value) (abi.
 				return nil, fmt.Errorf("delegated stream result: element type: %w", eerr)
 			}
 		}
-		return takeReadableStreamEnd(sub, sub.resources, elemDesc, h)
+		return takeReadableStreamEnd(sub, sub.resources, sub.resolve, elemDesc, h)
 
 	case binary.FutureDesc:
 		h, ok := v.(uint32)
@@ -632,15 +1116,139 @@ func providerHandleToRep(sub *Instance, desc binary.TypeDesc, v abi.Value) (abi.
 				return nil, fmt.Errorf("delegated future result: element type: %w", eerr)
 			}
 		}
-		return takeReadableFutureEnd(sub, sub.resources, elemDesc, h)
+		return takeReadableFutureEnd(sub, sub.resources, sub.resolve, elemDesc, h)
 
+	case binary.PrimitiveDesc:
+		if d.Prim == "error-context" {
+			return resolveHandleArg(sub, sub.resources, nil, sub.resolve, desc, v)
+		}
+		return v, nil
 	default:
 		return v, nil
 	}
 }
 
-// resultDescs returns a boundExport's result TypeDescs (one for the single
-// unnamed/first result form these compositions use).
+func hasNestedOwnedResources(result binary.TypeDesc, resolve abi.Resolver) bool {
+	_, scalarOwn := result.(binary.OwnDesc)
+	return !scalarOwn && typeContainsHandle(result, resolve, 0, ownedResource)
+}
+
+// pendingOwnedArg names a live handle from the caller's resource table.
+// Lowering transfers it only after the provider has room for its borrows.
+type pendingOwnedArg struct {
+	source      *handleTable
+	tag, handle uint32
+}
+
+func transferOwnedArgs(source *handleTable, dest *Instance, params []binary.TypeDesc, resolve abi.Resolver, args []abi.Value) error {
+	_, err := transferOwned(source, dest.resources, func(move func(uint32, uint32, uint32) (uint32, error)) (abi.Value, error) {
+		transfer := func(value abi.Value, desc binary.TypeDesc, _ int) (abi.Value, error) {
+			arg, ok := value.(pendingOwnedArg)
+			if !ok {
+				return value, nil
+			}
+			own, ok := desc.(binary.OwnDesc)
+			if !ok {
+				return nil, fmt.Errorf("expected an owned resource type, got %T", desc)
+			}
+			return move(arg.tag, arg.handle, dest.canonTag(own.ResourceType))
+		}
+		for i, arg := range args {
+			if i >= len(params) {
+				break
+			}
+			var err error
+			args[i], err = walkHandleValue(arg, params[i], resolve, transfer, 0)
+			if err != nil {
+				return nil, fmt.Errorf("param %d: %w", i, err)
+			}
+		}
+		return nil, nil
+	})
+	return err
+}
+
+func moveNestedOwnedResult(target *guestAsyncTarget, dest *handleTable, value abi.Value) (abi.Value, error) {
+	provider, export := target.sub, target.be
+	if provider == nil || export == nil || target.provToImp == nil {
+		return nil, fmt.Errorf("missing provider for delegated resource result")
+	}
+	if export.home != nil {
+		provider = export.home
+	}
+	return transferOwned(provider.resources, dest, func(move func(uint32, uint32, uint32) (uint32, error)) (abi.Value, error) {
+		return walkHandleValue(value, export.resultType, export.resolve, func(v abi.Value, td binary.TypeDesc, _ int) (abi.Value, error) {
+			own, ok := td.(binary.OwnDesc)
+			if !ok {
+				return v, nil
+			}
+			handle, ok := v.(uint32)
+			if !ok {
+				return nil, fmt.Errorf("expected an owned resource handle, got %T", v)
+			}
+			tag, ok := target.provToImp(own.ResourceType)
+			if !ok {
+				return nil, fmt.Errorf("consumer has no binding for resource type %d", own.ResourceType)
+			}
+			return move(provider.canonTag(own.ResourceType), handle, tag)
+		}, 0)
+	})
+}
+
+// transferOwned reserves all destination handles before releasing any source
+// handle. Failed validation or allocation restores the destination table.
+func transferOwned(src, dest *handleTable, prepare func(func(uint32, uint32, uint32) (uint32, error)) (abi.Value, error)) (abi.Value, error) {
+	// The shared scheduler serializes transfers within a composition.
+	// Public table operations acquire only one of these locks.
+	src.mu.Lock()
+	defer src.mu.Unlock()
+	if src != dest {
+		dest.mu.Lock()
+		defer dest.mu.Unlock()
+	}
+	if src.closed || dest.closed {
+		return nil, errHandleTableClosed
+	}
+	type transfer struct{ source, destination uint32 }
+	var transfers []transfer
+	seen := make(map[uint32]struct{})
+	slots, free := len(dest.entries), dest.free
+	result, err := prepare(func(sourceTag, handle, destTag uint32) (uint32, error) {
+		if _, duplicate := seen[handle]; duplicate {
+			return 0, fmt.Errorf("owned resource handle %d appears more than once in the transfer", handle)
+		}
+		entry, err := src.lookupTransferableOwn(sourceTag, handle)
+		if err != nil {
+			return 0, err
+		}
+		seen[handle] = struct{}{}
+		if src == dest {
+			if sourceTag != destTag {
+				return 0, fmt.Errorf("resource handle %d cannot change type in the same table", handle)
+			}
+			return handle, nil
+		}
+		if uint32(len(dest.entries)-len(dest.free)) >= dest.limit {
+			return 0, errHandleTableFull
+		}
+		minted := dest.addEntryLocked(&resourceEntry{typeIdx: destTag, rep: entry.rep, own: true})
+		transfers = append(transfers, transfer{source: handle, destination: minted})
+		return minted, nil
+	})
+	if err != nil {
+		for _, move := range transfers {
+			dest.entries[move.destination-1] = nil
+		}
+		dest.entries, dest.free = dest.entries[:slots], free
+		return nil, err
+	}
+	for _, move := range transfers {
+		src.removeEntryLocked(move.source)
+	}
+	return result, nil
+}
+
+// resultDescs returns the bound export's single result type, if any.
 func resultDescs(be *boundExport) []binary.TypeDesc {
 	if be.hasResult {
 		return []binary.TypeDesc{be.resultType}

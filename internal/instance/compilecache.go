@@ -14,16 +14,13 @@ import (
 // CompileCache caches wazy.CompiledModule handles for core module bytes,
 // letting repeated Instantiate calls against the SAME component skip
 // re-compiling (re-JITting) its embedded core modules every time. Pass one
-// via WithCompileCache to opt in; the default (no cache) behavior is
-// unchanged -- every Instantiate call recompiles its core modules exactly as
-// before.
+// via WithCompileCache to opt in. The default graph cache belongs to one
+// instantiation, so new instances start fresh compilations.
 //
 // # Key
 //
 // A cache entry is keyed by the exact core-module bytes handed to
-// CompileModule -- after any component-layer rewrite (e.g.
-// rewriteEmptyImportModuleName's anonymous-import-name patch), so the key
-// always matches what was actually compiled. This is sufficient because
+// CompileModule. This is sufficient because
 // nothing about how a core module is COMPILED varies by caller here: the
 // only ModuleConfig settings the component layer applies
 // (WithName/WithStartFunctions) take effect at InstantiateModule time, not
@@ -35,14 +32,10 @@ import (
 // # Ownership and lifetime
 //
 // A CompiledModule stored here is owned BY THE CACHE, not by any Instance
-// built from it. Instance.Close only closes the api.Module instances it
-// created (via InstantiateModule); it never closes the CompiledModule that
-// produced them -- unlike Runtime.InstantiateWithConfig's implicit-compile
-// path (which marks its CompiledModule closeWithModule so an instance's
-// Close cleans it up too), CompileModule+InstantiateModule through this
-// cache never sets that flag. So a cached CompiledModule, and the compiled
-// code it references, stays alive across many Instance lifetimes until the
-// cache itself is closed. Call Close on the CompileCache (typically
+// built from it. An instance closes its own modules before releasing any
+// instantiation-local cache. WithCompileCache keeps code alive across
+// instance lifetimes until the caller closes the cache. Call Close on the
+// CompileCache (typically
 // alongside the Runtime it was built against) once it's no longer needed;
 // after that, every Instance ever built through it is invalid and the cache
 // rejects reuse. Close is idempotent and clears decoded/ABI/plan metadata too.
@@ -52,29 +45,29 @@ import (
 // A CompiledModule belongs to the Runtime that compiled it -- wazy has no
 // cross-Runtime CompiledModule reuse. A CompileCache must therefore be used
 // with exactly one Runtime: the same r passed to every Instantiate call that
-// also passes this cache. Using one CompileCache across two different
-// Runtimes is a caller bug (the second Runtime's InstantiateModule would
-// receive a CompiledModule it never compiled); CompileCache does not detect
-// or guard against this -- pairing cache and Runtime correctly is the
-// caller's responsibility.
+// also passes this cache. Instantiation rejects compiled modules from
+// another runtime.
 //
 // # Concurrency
 //
 // CompileCache is safe for concurrent use: multiple goroutines may call
-// Instantiate with the same cache concurrently, including racing a first
-// Instantiate of the same component bytes. A miss race compiles at most
-// twice; the loser's redundant CompiledModule is closed immediately rather
-// than stored, and every caller (winner or loser) still gets back a valid,
-// usable CompiledModule.
+// Instantiate with the same cache concurrently. Requests for the same core
+// module share one compilation. A cancelled request can stop waiting without
+// interrupting other callers.
 type CompileCache struct {
 	stateMu sync.RWMutex
 	closed  bool
+	// A prepared component owns its byte slice. Calls with that same slice
+	// can use the decoded component without hashing the binary.
+	preparedBytes     []byte
+	preparedComponent *binary.Component
+	preparedLinking   *preparedLinking
 
-	mu    sync.Mutex
-	byKey map[string]wazy.CompiledModule
+	mu     sync.Mutex
+	bySize map[int]coreCompileBucket
 
 	// decMu guards byComp -- a separate lock so a decode cache hit never
-	// contends with a concurrent compile (byKey) lookup.
+	// contends with a concurrent compile (bySize) lookup.
 	decMu  sync.Mutex
 	byComp map[string]*binary.Component
 
@@ -94,15 +87,48 @@ type CompileCache struct {
 }
 
 var errCompileCacheClosed = errors.New("component/instance: compile cache is closed")
+var errCompileIncomplete = errors.New("component/instance: core compilation did not produce a module")
 
-// graphPlan is the cached, per-component output of the graph import-discovery
-// pass: the core-level import signatures every lowered import needs, plus each
-// embedded core module's bytes after the empty-import-name rewrite (identical
-// every instantiation, so the main instantiation loop reuses them instead of
-// re-slicing and re-rewriting). Immutable after graphPlanFor stores it.
+// A unique module size needs no content hash. Same-size variants use
+// an exact string map to keep lookups efficient even with many variants.
+type coreCompileBucket struct {
+	single   *compileEntry
+	variants map[string]*compileEntry
+}
+
+func (b coreCompileBucket) find(source []byte) *compileEntry {
+	if b.variants != nil {
+		return b.variants[string(source)]
+	}
+	if b.single != nil && bytes.Equal(b.single.source, source) {
+		return b.single
+	}
+	return nil
+}
+
+type compileEntry struct {
+	source []byte // an independent, immutable copy shared with the compiler
+	done   chan struct{}
+	mod    wazy.CompiledModule
+	err    error
+}
+
+// preparedLinking contains decisions that depend only on the decoded binary.
+// Instantiation still checks the host options before returning validationErr.
+type preparedLinking struct {
+	importNames   []string
+	validationErr error
+	graph         bool
+}
+
+// graphPlan records nested instantiation order, core-level import signatures,
+// and the compiled core modules owned by the cache.
 type graphPlan struct {
-	neededTypes map[string]map[string]coreFuncSig
-	rewritten   [][]byte // indexed by core module index; ready to compile/instantiate
+	neededTypes         map[string]map[string]coreFuncSig
+	modules             []wazy.CompiledModule // indexed by core module index
+	children            nestedInstancePlan
+	importGroups        []bool
+	streamFutureLayouts streamFutureLayoutCache
 }
 
 // NewCompileCache returns an empty CompileCache ready to pass to
@@ -110,11 +136,31 @@ type graphPlan struct {
 // Runtime-pairing rules.
 func NewCompileCache() *CompileCache {
 	return &CompileCache{
-		byKey:  make(map[string]wazy.CompiledModule),
+		bySize: make(map[int]coreCompileBucket),
 		byComp: make(map[string]*binary.Component),
 		byABI:  make(map[*binary.Component]map[uint32]*boundExportABI),
 		byPlan: make(map[*binary.Component]*graphPlan),
 	}
+}
+
+// PrepareCompileCache decodes a component and returns its owned bytes and cache.
+func PrepareCompileCache(wasm []byte) (*CompileCache, []byte, *binary.Component, error) {
+	owned, comp, err := decodeOwnedComponent(wasm)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	cache := NewCompileCache()
+	cache.preparedBytes = owned
+	cache.preparedComponent = comp
+	linking := &preparedLinking{
+		importNames:   appendInterfaceImportNames([]string{}, comp),
+		validationErr: validateComponentLinking(comp),
+	}
+	if linking.validationErr == nil {
+		linking.graph = needsGraphPath(comp) || needsImportPath(comp)
+	}
+	cache.preparedLinking = linking
+	return cache, owned, comp, nil
 }
 
 // abiFor returns the cached per-export ABI metadata for (comp, funcIdx),
@@ -158,34 +204,36 @@ func (c *CompileCache) abiFor(comp *binary.Component, funcIdx uint32, compute fu
 	return a
 }
 
-// graphPlanFor returns the cached graphPlan for comp, computing it once on a
-// miss via compute. compute may fail (decode/rewrite of a malformed embedded
-// core module); a failure is returned to the caller and NOT cached (it is
-// deterministic and would recur, but the instantiation fails anyway). Mirrors
-// abiFor's lock/recheck-on-store shape; a miss race computes at most twice and
-// both results are equivalent (compute is pure over the immutable component).
+// graphPlanFor caches successful plans. Build outside stateMu because planning
+// also acquires the compile cache, and recheck closure before publishing.
 func (c *CompileCache) graphPlanFor(comp *binary.Component, compute func() (*graphPlan, error)) (*graphPlan, error) {
 	c.stateMu.RLock()
-	defer c.stateMu.RUnlock()
 	if c.closed {
+		c.stateMu.RUnlock()
 		return nil, errCompileCacheClosed
 	}
 	c.planMu.Lock()
-	if p, ok := c.byPlan[comp]; ok {
-		c.planMu.Unlock()
-		return p, nil
-	}
+	plan := c.byPlan[comp]
 	c.planMu.Unlock()
+	c.stateMu.RUnlock()
+	if plan != nil {
+		return plan, nil
+	}
 
 	p, err := compute()
 	if err != nil {
 		return nil, err
 	}
 
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	if c.closed {
+		return nil, errCompileCacheClosed
+	}
 	c.planMu.Lock()
 	defer c.planMu.Unlock()
 	if existing, ok := c.byPlan[comp]; ok {
-		return existing, nil // lost a race -- both are equivalent (compute is pure)
+		return existing, nil
 	}
 	c.byPlan[comp] = p
 	return p, nil
@@ -199,11 +247,14 @@ func (c *CompileCache) graphPlanFor(comp *binary.Component, compute func() (*gra
 // every Instance built from it, exactly like a cached CompiledModule. This
 // skips re-parsing the component binary (~40% of a cached instantiation's
 // allocations) on every call.
-func (c *CompileCache) getOrDecode(componentBytes []byte) (*binary.Component, error) {
+func (c *CompileCache) getOrDecode(componentBytes []byte) (*binary.Component, *preparedLinking, error) {
 	c.stateMu.RLock()
 	defer c.stateMu.RUnlock()
 	if c.closed {
-		return nil, errCompileCacheClosed
+		return nil, nil, errCompileCacheClosed
+	}
+	if c.matchesPreparedBytes(componentBytes) {
+		return c.preparedComponent, c.preparedLinking, nil
 	}
 	// The hit path uses the map[string(byteslice)] idiom, which the Go compiler
 	// lowers to a no-copy lookup -- so a cache hit allocates nothing (crucial:
@@ -212,61 +263,115 @@ func (c *CompileCache) getOrDecode(componentBytes []byte) (*binary.Component, er
 	c.decMu.Lock()
 	if comp, ok := c.byComp[string(componentBytes)]; ok {
 		c.decMu.Unlock()
-		return comp, nil
+		return comp, nil, nil
 	}
 	c.decMu.Unlock()
 
-	comp, err := binary.Decode(bytes.NewReader(componentBytes))
+	_, comp, err := decodeOwnedComponent(componentBytes)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	key := string(componentBytes) // copy into the map key; safe if the caller reuses the backing array
 	c.decMu.Lock()
 	defer c.decMu.Unlock()
 	if existing, ok := c.byComp[key]; ok {
-		return existing, nil // lost a decode race -- reuse the winner (decode is pure, both are equivalent)
+		return existing, nil, nil // reuse the winner of a concurrent decode
 	}
 	c.byComp[key] = comp
-	return comp, nil
+	return comp, nil, nil
 }
 
-// getOrCompile returns the CompiledModule for coreBytes, compiling via r on
-// a miss and storing the result for future callers. See CompileCache's doc.
-func (c *CompileCache) getOrCompile(ctx context.Context, r wazy.Runtime, coreBytes []byte) (wazy.CompiledModule, error) {
+func decodeOwnedComponent(source []byte) ([]byte, *binary.Component, error) {
+	// Let the decoder reject oversized input before we make a copy.
+	if uint64(len(source)) <= binary.DefaultDecodeLimits.MaxInputBytes {
+		source = bytes.Clone(source)
+	}
+	comp, err := binary.DecodeBytes(source)
+	return source, comp, err
+}
+
+// matchesPreparedBytes requires the caller to hold stateMu.
+func (c *CompileCache) matchesPreparedBytes(source []byte) bool {
+	return len(source) != 0 && len(source) == len(c.preparedBytes) && &source[0] == &c.preparedBytes[0]
+}
+
+// getOrCompile finds or compiles the exact bytes. It returns a stable entry so
+// graph linking can recognize repeated modules without keeping its own byte key.
+func (c *CompileCache) getOrCompile(ctx context.Context, r wazy.Runtime, coreBytes []byte) (*compileEntry, error) {
 	c.stateMu.RLock()
 	defer c.stateMu.RUnlock()
 	if c.closed {
 		return nil, errCompileCacheClosed
 	}
-	// Look up with map[string(coreBytes)] -- the compiler elides the []byte->string
-	// copy for a map index expression, so a cache HIT (the steady state) allocates
-	// nothing. The key is only materialized on the miss/store path below, exactly
-	// as getOrDecode does. (Previously this copied the whole module bytes on every
-	// hit, ~250 KB/op on the real_hello graph.)
-	c.mu.Lock()
-	if cm, ok := c.byKey[string(coreBytes)]; ok {
+	size := len(coreBytes)
+	for {
+		c.mu.Lock()
+		bucket := c.bySize[size]
+		if entry := bucket.find(coreBytes); entry != nil {
+			done := entry.done
+			c.mu.Unlock()
+			if done == nil {
+				return entry, nil
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-done:
+				if errors.Is(entry.err, context.Canceled) || errors.Is(entry.err, context.DeadlineExceeded) {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					continue
+				}
+				return entry, entry.err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+		entry := &compileEntry{
+			source: bytes.Clone(coreBytes),
+			done:   make(chan struct{}),
+			err:    errCompileIncomplete,
+		}
+		if bucket.single != nil {
+			bucket.variants = map[string]*compileEntry{string(bucket.single.source): bucket.single}
+			bucket.single = nil
+		}
+		if bucket.variants == nil {
+			bucket.single = entry
+		} else {
+			bucket.variants[string(entry.source)] = entry
+		}
+		c.bySize[size] = bucket
 		c.mu.Unlock()
-		return cm, nil
+		return c.compile(ctx, r, entry)
 	}
-	c.mu.Unlock()
+}
 
-	cm, err := r.CompileModule(ctx, coreBytes)
-	if err != nil {
-		return nil, err
+func (c *CompileCache) compile(ctx context.Context, r wazy.Runtime, entry *compileEntry) (*compileEntry, error) {
+	defer func() {
+		c.mu.Lock()
+		if entry.err != nil {
+			size := len(entry.source)
+			bucket := c.bySize[size]
+			delete(bucket.variants, string(entry.source))
+			if len(bucket.variants) == 0 {
+				delete(c.bySize, size)
+			}
+		}
+		close(entry.done)
+		entry.done = nil
+		c.mu.Unlock()
+	}()
+	mod, err := r.CompileModule(ctx, entry.source, true)
+	if mod == nil && err == nil {
+		err = errCompileIncomplete
 	}
-
-	key := string(coreBytes) // copy into the map key; safe if the caller reuses the backing array
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if existing, ok := c.byKey[key]; ok {
-		// Lost a race with a concurrent compile of the same bytes: use the
-		// winner's CompiledModule and don't leak the redundant one just built.
-		_ = cm.Close(ctx)
-		return existing, nil
-	}
-	c.byKey[key] = cm
-	return cm, nil
+	entry.mod, entry.err = mod, err
+	return entry, err
 }
 
 // Close releases every CompiledModule this cache holds. Every Instance ever
@@ -280,26 +385,27 @@ func (c *CompileCache) Close(ctx context.Context) error {
 		return nil
 	}
 	c.closed = true
+	c.preparedBytes, c.preparedComponent, c.preparedLinking = nil, nil, nil
 
-	c.mu.Lock()
+	// The state lock excludes every cache operation, including any
+	// compilation that can still publish a module.
+	modules := c.bySize
+	c.bySize = nil
+	c.byComp, c.byABI, c.byPlan = nil, nil, nil
 	var firstErr error
-	for k, cm := range c.byKey {
-		if err := cm.Close(ctx); err != nil && firstErr == nil {
+	closeEntry := func(entry *compileEntry) {
+		if err := entry.mod.Close(ctx); err != nil && firstErr == nil {
 			firstErr = err
 		}
-		delete(c.byKey, k)
 	}
-	c.mu.Unlock()
-
-	c.decMu.Lock()
-	c.byComp = make(map[string]*binary.Component)
-	c.decMu.Unlock()
-	c.abiMu.Lock()
-	c.byABI = make(map[*binary.Component]map[uint32]*boundExportABI)
-	c.abiMu.Unlock()
-	c.planMu.Lock()
-	c.byPlan = make(map[*binary.Component]*graphPlan)
-	c.planMu.Unlock()
+	for _, bucket := range modules {
+		if bucket.single != nil {
+			closeEntry(bucket.single)
+		}
+		for _, entry := range bucket.variants {
+			closeEntry(entry)
+		}
+	}
 	return firstErr
 }
 
@@ -319,15 +425,14 @@ func instantiateCoreModule(ctx context.Context, r wazy.Runtime, cfg *config, cor
 
 // instantiateCoreModuleCacheable is instantiateCoreModule with an explicit
 // cacheable flag. Pass false when coreBytes carry a per-instantiation-unique
-// name (an empty-import rewrite -- see rewriteEmptyImportModuleName's changed
-// return): such bytes are never reused, so caching them only grows the cache.
+// shim import name because those bytes cannot be reused across instances.
 func instantiateCoreModuleCacheable(ctx context.Context, r wazy.Runtime, cfg *config, coreBytes []byte, moduleCfg wazy.ModuleConfig, cacheable bool) (api.Module, error) {
 	if !cacheable || cfg == nil || cfg.compileCache == nil {
 		return r.InstantiateWithConfig(ctx, coreBytes, moduleCfg)
 	}
-	compiled, err := cfg.compileCache.getOrCompile(ctx, r, coreBytes)
+	entry, err := cfg.compileCache.getOrCompile(ctx, r, coreBytes)
 	if err != nil {
 		return nil, err
 	}
-	return r.InstantiateModule(ctx, compiled, moduleCfg)
+	return r.InstantiateModule(ctx, entry.mod, moduleCfg)
 }

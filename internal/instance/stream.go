@@ -62,19 +62,9 @@ type guestBuffer struct {
 	elemSz  uint32          // 0 when elem == nil
 	numeric bool            // noneOrNumberType(elem) -- the memmove fast path
 
-	// inst is the owning Instance -- its handle table + resource-type
-	// canonicalizer, needed only for ownElem's per-element transfer below.
-	// nil for a host-driven copy that never allocates a guestBuffer with a
-	// resource element (guestBuffer is always instance-owned in practice;
-	// nil is defensive, not a real call shape).
+	// Own handles transfer through the host representation at any depth.
 	inst *Instance
-
-	// ownElem is non-nil exactly when elem is a TOP-LEVEL own<R> (Feature 3,
-	// docs/component-model-async-final3-fable.md §3.4) -- the per-element
-	// transfer arm in read/write below. nil for every other element shape
-	// (including a bare stream/future and every numeric/non-resource
-	// element), so those keep today's exact byte-for-byte behavior.
-	ownElem *binary.OwnDesc
+	owns bool
 
 	ptr      uint32 // advances elemSz per element copied
 	length   uint32
@@ -107,11 +97,8 @@ func newGuestBuffer(inst *Instance, memMod api.Module, realloc abi.Realloc, reso
 			return nil, fmt.Errorf("stream/future buffer: bounds: ptr=%d length=%d elemSz=%d mem_len=%d", ptr, length, elemSz, len(mem))
 		}
 	}
-	var ownElem *binary.OwnDesc
-	if od, ok := elem.(binary.OwnDesc); ok {
-		ownElem = &od
-	}
-	return &guestBuffer{memMod: memMod, realloc: realloc, resolve: resolve, elem: elem, elemSz: elemSz, numeric: numeric, inst: inst, ownElem: ownElem, ptr: ptr, length: length}, nil
+	owns := !numeric && elemContainsResourceHandle(elem, resolve, 0)
+	return &guestBuffer{memMod: memMod, realloc: realloc, resolve: resolve, elem: elem, elemSz: elemSz, numeric: numeric, inst: inst, owns: owns, ptr: ptr, length: length}, nil
 }
 
 func (b *guestBuffer) remain() uint32     { return b.length - b.progress }
@@ -122,6 +109,10 @@ func (b *guestBuffer) progressed() uint32 { return b.progress }
 // (represented as nil abi.Value each); else Load each element at
 // b.ptr+i*elemSz, advancing ptr, progress += n.
 func (b *guestBuffer) read(n uint32) ([]abi.Value, error) {
+	budget := abi.NewTransferLoadBudget()
+	if err := budget.ReserveValues(uint64(n)); err != nil {
+		return nil, err
+	}
 	if b.elem == nil {
 		b.progress += n
 		return make([]abi.Value, n), nil
@@ -132,30 +123,15 @@ func (b *guestBuffer) read(n uint32) ([]abi.Value, error) {
 	}
 	out := make([]abi.Value, n)
 	for i := uint32(0); i < n; i++ {
-		v, err := abi.Load(mem, b.ptr, b.elem, b.resolve)
+		v, err := budget.Load(b.realloc.Encoding, mem, b.ptr, b.elem, b.resolve)
 		if err != nil {
 			return nil, fmt.Errorf("stream/future buffer read: element %d: %w", i, err)
 		}
-		// Feature 3 (docs/component-model-async-final3-fable.md §3.4): an
-		// own<R> element is loaded as a bare uint32 HANDLE in THIS
-		// (writer's) table (abi.Load's own-as-i32 mapping) -- reduce it to
-		// the host-level rep intermediate here, at rendezvous time, exactly
-		// where the reference's Buffer lift step does it. TakeOwn removes
-		// the handle from the writer's table (ownership transfers to
-		// whichever side calls write() with the returned rep) and enforces
-		// the usual own/lend invariants -- a lent-out handle traps mid-copy,
-		// leaving elements 0..i-1 already transferred (reference-matching
-		// partial-transfer behavior).
-		if b.ownElem != nil {
-			h, ok := v.(uint32)
-			if !ok {
-				return nil, fmt.Errorf("stream/future buffer read: element %d: own<%d>: expected a uint32 handle, got %T", i, b.ownElem.ResourceType, v)
+		if b.owns {
+			v, err = walkHandleValue(v, b.elem, b.resolve, b.takeOwn, 0)
+			if err != nil {
+				return nil, fmt.Errorf("stream/future buffer read: element %d: %w", i, err)
 			}
-			rep, terr := b.inst.resources.TakeOwn(b.inst.canonTag(b.ownElem.ResourceType), h)
-			if terr != nil {
-				return nil, fmt.Errorf("stream/future buffer read: element %d: own<%d>: %w", i, b.ownElem.ResourceType, terr)
-			}
-			v = rep
 		}
 		out[i] = v
 		b.ptr += b.elemSz
@@ -176,25 +152,44 @@ func (b *guestBuffer) write(vs []abi.Value) error {
 		return fmt.Errorf("stream/future buffer write: calling module has no memory")
 	}
 	for i, v := range vs {
-		// Feature 3: the mirror of read's transfer arm above -- v is the
-		// host-level rep intermediate (either just TakeOwn-reduced by the
-		// writer-side read() in the SAME rendezvous copy, or a host-supplied
-		// rep for a host<->guest stream); mint a fresh own handle in THIS
-		// (reader's) table before storing it as the guest-visible i32.
-		if b.ownElem != nil {
-			rep, ok := v.(uint32)
-			if !ok {
-				return fmt.Errorf("stream/future buffer write: element %d: own<%d>: expected a uint32 rep, got %T", i, b.ownElem.ResourceType, v)
+		if b.owns {
+			var err error
+			v, err = walkHandleValue(v, b.elem, b.resolve, b.makeOwn, 0)
+			if err != nil {
+				return fmt.Errorf("stream/future buffer write: element %d: %w", i, err)
 			}
-			v = b.inst.resources.NewOwn(b.inst.canonTag(b.ownElem.ResourceType), rep)
 		}
-		if err := abi.Store(mem, b.ptr, b.elem, v, b.resolve, b.realloc); err != nil {
+		if err := abi.StoreIn(&mem, b.ptr, b.elem, v, b.resolve, b.realloc); err != nil {
 			return fmt.Errorf("stream/future buffer write: element %d: %w", i, err)
 		}
 		b.ptr += b.elemSz
 	}
 	b.progress += uint32(len(vs))
 	return nil
+}
+
+func (b *guestBuffer) takeOwn(value abi.Value, typ binary.TypeDesc, _ int) (abi.Value, error) {
+	own, ok := typ.(binary.OwnDesc)
+	if !ok {
+		return value, nil
+	}
+	handle, ok := value.(uint32)
+	if !ok {
+		return nil, fmt.Errorf("own<%d>: expected a uint32 handle, got %T", own.ResourceType, value)
+	}
+	return b.inst.resources.TakeOwn(b.inst.canonTag(own.ResourceType), handle)
+}
+
+func (b *guestBuffer) makeOwn(value abi.Value, typ binary.TypeDesc, _ int) (abi.Value, error) {
+	own, ok := typ.(binary.OwnDesc)
+	if !ok {
+		return value, nil
+	}
+	rep, ok := value.(uint32)
+	if !ok {
+		return nil, fmt.Errorf("own<%d>: expected a uint32 rep, got %T", own.ResourceType, value)
+	}
+	return b.inst.resources.TryNewOwn(b.inst.canonTag(own.ResourceType), rep)
 }
 
 // hostBuffer is the host-side buffer (stream_host.go): values live in Go, no
@@ -268,23 +263,27 @@ type sharedStream struct {
 	// consumer's imported alias of it) -- see passing-resources.wast, whose
 	// $Consumer imports the stream's readable end under its own local type
 	// index for $R.
-	elemIn *Instance
+	elemIn      *Instance
+	elemResolve abi.Resolver
 
 	dropped bool
+	closed  chan struct{}
+	onClose func()
 
 	// The pending side. pendingInst identifies the guest instance whose
 	// buffer is parked (nil for a host buffer) -- consumed ONLY by the
 	// "temporary" same-instance trap below.
 	pendingInst       *Instance
 	pendingBuffer     copyBuffer
+	pendingWaitable   *waitable
 	pendingOnCopy     onCopyFn
 	pendingOnCopyDone onCopyDoneFn
 }
 
-func (s *sharedStream) resetPending() { s.setPending(nil, nil, nil, nil) }
+func (s *sharedStream) resetPending() { s.setPending(nil, nil, nil, nil, nil) }
 
-func (s *sharedStream) setPending(inst *Instance, b copyBuffer, oc onCopyFn, ocd onCopyDoneFn) {
-	s.pendingInst, s.pendingBuffer, s.pendingOnCopy, s.pendingOnCopyDone = inst, b, oc, ocd
+func (s *sharedStream) setPending(inst *Instance, b copyBuffer, w *waitable, oc onCopyFn, ocd onCopyDoneFn) {
+	s.pendingInst, s.pendingBuffer, s.pendingWaitable, s.pendingOnCopy, s.pendingOnCopyDone = inst, b, w, oc, ocd
 }
 
 // resetAndNotifyPending clears pending BEFORE invoking the callback
@@ -300,21 +299,28 @@ func (s *sharedStream) cancel() { s.resetAndNotifyPending(copyCancelled) }
 func (s *sharedStream) drop() {
 	if !s.dropped {
 		s.dropped = true
+		if s.closed != nil {
+			close(s.closed)
+		}
 		if s.pendingBuffer != nil {
 			s.resetAndNotifyPending(copyDropped)
+		}
+		if closeStream := s.onClose; closeStream != nil {
+			s.onClose = nil
+			closeStream()
 		}
 	}
 }
 
 // write is a writable-end (or host-writer) call with src as the source
 // buffer. Branch-for-branch transliteration of stream_copy's write side.
-func (s *sharedStream) write(inst *Instance, src copyBuffer, onCopy onCopyFn, onCopyDone onCopyDoneFn) error {
+func (s *sharedStream) write(inst *Instance, src copyBuffer, w *waitable, onCopy onCopyFn, onCopyDone onCopyDoneFn) error {
 	switch {
 	case s.dropped:
 		onCopyDone(copyDropped)
 
 	case s.pendingBuffer == nil:
-		s.setPending(inst, src, onCopy, onCopyDone) // park; rendezvous later
+		s.setPending(inst, src, w, onCopy, onCopyDone) // park; rendezvous later
 
 	default:
 		// trap_if(inst is pending_inst and not none_or_number_type(t)): the
@@ -345,7 +351,7 @@ func (s *sharedStream) write(inst *Instance, src copyBuffer, onCopy onCopyFn, on
 			// via an earlier partial rendezvous and is only parked awaiting
 			// delivery): complete it, then park ourselves in its place.
 			s.resetAndNotifyPending(copyCompleted)
-			s.setPending(inst, src, onCopy, onCopyDone)
+			s.setPending(inst, src, w, onCopy, onCopyDone)
 		}
 	}
 	return nil
@@ -356,13 +362,13 @@ func (s *sharedStream) write(inst *Instance, src copyBuffer, onCopy onCopyFn, on
 // read against a parked 0-length write takes the remain()==0 else-branch
 // (completes the parked writer, parks the reader). Reference asymmetry, kept
 // verbatim.
-func (s *sharedStream) read(inst *Instance, dst copyBuffer, onCopy onCopyFn, onCopyDone onCopyDoneFn) error {
+func (s *sharedStream) read(inst *Instance, dst copyBuffer, w *waitable, onCopy onCopyFn, onCopyDone onCopyDoneFn) error {
 	switch {
 	case s.dropped:
 		onCopyDone(copyDropped)
 
 	case s.pendingBuffer == nil:
-		s.setPending(inst, dst, onCopy, onCopyDone)
+		s.setPending(inst, dst, w, onCopy, onCopyDone)
 
 	default:
 		if inst != nil && inst == s.pendingInst && !s.numeric {
@@ -379,7 +385,7 @@ func (s *sharedStream) read(inst *Instance, dst copyBuffer, onCopy onCopyFn, onC
 			onCopyDone(copyCompleted)
 		} else {
 			s.resetAndNotifyPending(copyCompleted)
-			s.setPending(inst, dst, onCopy, onCopyDone)
+			s.setPending(inst, dst, w, onCopy, onCopyDone)
 		}
 	}
 	return nil
@@ -399,9 +405,23 @@ func (s *sharedStream) read(inst *Instance, dst copyBuffer, onCopy onCopyFn, onC
 //     realloc -- pointers are never carried across memories.
 func copyElements(numeric bool, dst, src copyBuffer, n uint32) error {
 	if numeric {
-		if dstG, ok := dst.(*guestBuffer); ok {
-			if srcG, ok2 := src.(*guestBuffer); ok2 {
-				return copyElementsMemmove(dstG, srcG, n)
+		switch d := dst.(type) {
+		case *guestBuffer:
+			switch s := src.(type) {
+			case *guestBuffer:
+				return copyElementsMemmove(d, s, n)
+			case *byteBuffer:
+				return copyStreamBytes(d, s, n, true)
+			}
+		case *byteBuffer:
+			switch s := src.(type) {
+			case *guestBuffer:
+				return copyStreamBytes(s, d, n, false)
+			case *byteBuffer:
+				copy(d.data[d.progress:d.progress+n], s.data[s.progress:s.progress+n])
+				d.progress += n
+				s.progress += n
+				return nil
 			}
 		}
 	}
@@ -626,18 +646,20 @@ type sharedFuture struct {
 	numeric bool
 
 	// elemIn is sharedStream.elemIn's twin -- see its doc.
-	elemIn *Instance
+	elemIn      *Instance
+	elemResolve abi.Resolver
 
 	dropped           bool
 	pendingInst       *Instance
 	pendingBuffer     copyBuffer
+	pendingWaitable   *waitable
 	pendingOnCopyDone onCopyDoneFn
 }
 
-func (f *sharedFuture) resetPending() { f.setPending(nil, nil, nil) }
+func (f *sharedFuture) resetPending() { f.setPending(nil, nil, nil, nil) }
 
-func (f *sharedFuture) setPending(inst *Instance, b copyBuffer, ocd onCopyDoneFn) {
-	f.pendingInst, f.pendingBuffer, f.pendingOnCopyDone = inst, b, ocd
+func (f *sharedFuture) setPending(inst *Instance, b copyBuffer, w *waitable, ocd onCopyDoneFn) {
+	f.pendingInst, f.pendingBuffer, f.pendingWaitable, f.pendingOnCopyDone = inst, b, w, ocd
 }
 
 func (f *sharedFuture) resetAndNotifyPending(result copyResult) {
@@ -652,12 +674,12 @@ func (f *sharedFuture) cancel() { f.resetAndNotifyPending(copyCancelled) }
 // is a reference assert, unreachable through the builtins (a future end
 // checks state==DONE-unreachable / never re-reads after DONE) -- kept as a
 // Go panic-assert, not a trap.
-func (f *sharedFuture) read(inst *Instance, dst copyBuffer, onCopyDone onCopyDoneFn) error {
+func (f *sharedFuture) read(inst *Instance, dst copyBuffer, w *waitable, onCopyDone onCopyDoneFn) error {
 	if f.dropped {
 		panic("BUG: sharedFuture.read on a dropped future (unreachable: WritableFutureEnd.drop's trap_if(state != DONE) makes this impossible)")
 	}
 	if f.pendingBuffer == nil {
-		f.setPending(inst, dst, onCopyDone)
+		f.setPending(inst, dst, w, onCopyDone)
 		return nil
 	}
 	if inst != nil && inst == f.pendingInst && !f.numeric {
@@ -674,13 +696,13 @@ func (f *sharedFuture) read(inst *Instance, dst copyBuffer, onCopyDone onCopyDon
 }
 
 // write mirrors future_copy's write side.
-func (f *sharedFuture) write(inst *Instance, src copyBuffer, onCopyDone onCopyDoneFn) error {
+func (f *sharedFuture) write(inst *Instance, src copyBuffer, w *waitable, onCopyDone onCopyDoneFn) error {
 	if f.dropped {
 		onCopyDone(copyDropped) // reader gave up
 		return nil
 	}
 	if f.pendingBuffer == nil {
-		f.setPending(inst, src, onCopyDone)
+		f.setPending(inst, src, w, onCopyDone)
 		return nil
 	}
 	if inst != nil && inst == f.pendingInst && !f.numeric {
@@ -723,9 +745,20 @@ func (f *sharedFuture) drop() {
 // through to elemTypesCompatible so an own<R> element compares by resource
 // IDENTITY, not raw local type index (Feature 3, see elemTypesCompatible's
 // doc, composition.go).
-func peekReadableStreamEnd(in *Instance, t *handleTable, elemDesc binary.TypeDesc, i uint32) (*streamEnd, error) {
-	raw, ok := t.getEntry(i)
-	if !ok {
+func peekReadableStreamEnd(in *Instance, t *handleTable, resolve abi.Resolver, elemDesc binary.TypeDesc, i uint32) (*streamEnd, error) {
+	raw, _ := t.getEntry(i)
+	se, err := readableStreamEnd(raw, i)
+	if err != nil {
+		return nil, err
+	}
+	if !elemTypesCompatibleWithResolvers(se.shared.elemIn, se.shared.elemResolve, se.shared.elem, in, resolve, elemDesc) {
+		return nil, fmt.Errorf("handle %d: stream element type mismatch", i)
+	}
+	return se, nil
+}
+
+func readableStreamEnd(raw tableEntry, i uint32) (*streamEnd, error) {
+	if raw == nil {
 		return nil, fmt.Errorf("unknown stream handle %d", i)
 	}
 	se, ok := raw.(*streamEnd)
@@ -734,9 +767,6 @@ func peekReadableStreamEnd(in *Instance, t *handleTable, elemDesc binary.TypeDes
 	}
 	if se.side != sideReadable {
 		return nil, fmt.Errorf("handle %d is not a READABLE stream end", i)
-	}
-	if !elemTypesCompatible(se.shared.elemIn, se.shared.elem, in, elemDesc) {
-		return nil, fmt.Errorf("handle %d: stream element type mismatch", i)
 	}
 	if se.state != copyIdle {
 		return nil, fmt.Errorf("handle %d: %s", i, liftNotIdleTrapText(false, se.state))
@@ -751,8 +781,8 @@ func peekReadableStreamEnd(in *Instance, t *handleTable, elemDesc binary.TypeDes
 // i from t, trapping unless it is a readable stream end of elem type
 // elemDesc, idle, and not joined to a waitable set. Returns the shared
 // object -- the lifted host-level value.
-func takeReadableStreamEnd(in *Instance, t *handleTable, elemDesc binary.TypeDesc, i uint32) (*sharedStream, error) {
-	se, err := peekReadableStreamEnd(in, t, elemDesc, i)
+func takeReadableStreamEnd(in *Instance, t *handleTable, resolve abi.Resolver, elemDesc binary.TypeDesc, i uint32) (*sharedStream, error) {
+	se, err := peekReadableStreamEnd(in, t, resolve, elemDesc, i)
 	if err != nil {
 		return nil, err
 	}
@@ -761,9 +791,20 @@ func takeReadableStreamEnd(in *Instance, t *handleTable, elemDesc binary.TypeDes
 }
 
 // peekReadableFutureEnd is peekReadableStreamEnd's future twin.
-func peekReadableFutureEnd(in *Instance, t *handleTable, elemDesc binary.TypeDesc, i uint32) (*futureEnd, error) {
-	raw, ok := t.getEntry(i)
-	if !ok {
+func peekReadableFutureEnd(in *Instance, t *handleTable, resolve abi.Resolver, elemDesc binary.TypeDesc, i uint32) (*futureEnd, error) {
+	raw, _ := t.getEntry(i)
+	fe, err := readableFutureEnd(raw, i)
+	if err != nil {
+		return nil, err
+	}
+	if !elemTypesCompatibleWithResolvers(fe.shared.elemIn, fe.shared.elemResolve, fe.shared.elem, in, resolve, elemDesc) {
+		return nil, fmt.Errorf("handle %d: future element type mismatch", i)
+	}
+	return fe, nil
+}
+
+func readableFutureEnd(raw tableEntry, i uint32) (*futureEnd, error) {
+	if raw == nil {
 		return nil, fmt.Errorf("unknown future handle %d", i)
 	}
 	fe, ok := raw.(*futureEnd)
@@ -772,9 +813,6 @@ func peekReadableFutureEnd(in *Instance, t *handleTable, elemDesc binary.TypeDes
 	}
 	if fe.side != sideReadable {
 		return nil, fmt.Errorf("handle %d is not a READABLE future end", i)
-	}
-	if !elemTypesCompatible(fe.shared.elemIn, fe.shared.elem, in, elemDesc) {
-		return nil, fmt.Errorf("handle %d: future element type mismatch", i)
 	}
 	if fe.state != copyIdle {
 		return nil, fmt.Errorf("handle %d: %s", i, liftNotIdleTrapText(true, fe.state))
@@ -786,8 +824,8 @@ func peekReadableFutureEnd(in *Instance, t *handleTable, elemDesc binary.TypeDes
 }
 
 // takeReadableFutureEnd is takeReadableStreamEnd's future twin.
-func takeReadableFutureEnd(in *Instance, t *handleTable, elemDesc binary.TypeDesc, i uint32) (*sharedFuture, error) {
-	fe, err := peekReadableFutureEnd(in, t, elemDesc, i)
+func takeReadableFutureEnd(in *Instance, t *handleTable, resolve abi.Resolver, elemDesc binary.TypeDesc, i uint32) (*sharedFuture, error) {
+	fe, err := peekReadableFutureEnd(in, t, resolve, elemDesc, i)
 	if err != nil {
 		return nil, err
 	}

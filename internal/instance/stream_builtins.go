@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/wago-org/component-model/internal/abi"
 	"github.com/wago-org/component-model/internal/binary"
@@ -28,14 +29,7 @@ func sideName(side endSide) string {
 	return "readable"
 }
 
-// elemContainsResourceHandle walks t for an own/borrow at any depth -- the
-// Phase 2 bind-time ceiling on a stream/future ELEMENT type (design doc
-// §1.4's "Bind-time fail-loud ceiling": own-in-element needs per-element
-// table transfer this milestone doesn't build; borrow is a spec assert).
-// Deliberately separate from typeContainsResource (instance.go), which also
-// matches stream/future/error-context themselves -- a different question
-// (does resolveArgHandlesDepth need to walk this param) from "does this
-// ELEMENT type carry a resource handle".
+// elemContainsResourceHandle looks for own or borrow values in a data element.
 func elemContainsResourceHandle(t binary.TypeDesc, resolve abi.Resolver, depth int) bool {
 	if depth > maxResourceWalkDepth {
 		return false
@@ -43,7 +37,11 @@ func elemContainsResourceHandle(t binary.TypeDesc, resolve abi.Resolver, depth i
 	switch d := t.(type) {
 	case binary.OwnDesc, binary.BorrowDesc:
 		return true
+	case binary.MapDesc:
+		return elemRefContainsResourceHandle(&d.Key, resolve, depth) || elemRefContainsResourceHandle(&d.Value, resolve, depth)
 	case binary.ListDesc:
+		return elemRefContainsResourceHandle(&d.Element, resolve, depth)
+	case binary.FixedLengthListDesc:
 		return elemRefContainsResourceHandle(&d.Element, resolve, depth)
 	case binary.OptionDesc:
 		return elemRefContainsResourceHandle(&d.Element, resolve, depth)
@@ -84,14 +82,7 @@ func elemRefContainsResourceHandle(ref *binary.TypeRef, resolve abi.Resolver, de
 	return elemContainsResourceHandle(t, resolve, depth+1)
 }
 
-// elemContainsBorrowHandle is elemContainsResourceHandle's borrow-only twin
-// (Feature 3, docs/component-model-async-final3-fable.md §3.2): the spec
-// unconditionally disallows a borrow anywhere in a stream/future element
-// type (a borrow's lifetime cannot outlive the call that lent it, which a
-// stream/future's async, unbounded-duration transfer can never guarantee),
-// so this walk exists to reject it with a spec-grounded message, kept
-// separate from own's own (allowed at the top level -- see
-// resolveStreamOrFutureElem) so the two ceilings can be told apart.
+// elemContainsBorrowHandle rejects borrows whose scope cannot outlive the call.
 func elemContainsBorrowHandle(t binary.TypeDesc, resolve abi.Resolver, depth int) bool {
 	if depth > maxResourceWalkDepth {
 		return false
@@ -101,7 +92,11 @@ func elemContainsBorrowHandle(t binary.TypeDesc, resolve abi.Resolver, depth int
 		return true
 	case binary.OwnDesc:
 		return false
+	case binary.MapDesc:
+		return elemRefContainsBorrowHandle(&d.Key, resolve, depth) || elemRefContainsBorrowHandle(&d.Value, resolve, depth)
 	case binary.ListDesc:
+		return elemRefContainsBorrowHandle(&d.Element, resolve, depth)
+	case binary.FixedLengthListDesc:
 		return elemRefContainsBorrowHandle(&d.Element, resolve, depth)
 	case binary.OptionDesc:
 		return elemRefContainsBorrowHandle(&d.Element, resolve, depth)
@@ -174,21 +169,8 @@ func resolveStreamOrFutureElem(comp *binary.Component, resolve abi.Resolver, isF
 	if err != nil {
 		return nil, 0, 0, false, fmt.Errorf("element type: %w", err)
 	}
-	// Feature 3 (docs/component-model-async-final3-fable.md §3.2): a
-	// TOP-LEVEL own<R> element is allowed -- the per-element transfer below
-	// (guestBuffer.read/write) mints/takes it in the writer's/reader's own
-	// handle table at rendezvous time, exactly the reference's Buffer
-	// lift/lower semantics. A borrow anywhere is still rejected (spec:
-	// invalid in a stream/future element type, its scoped lifetime can't
-	// survive an async, unbounded-duration transfer). own at depth > 0
-	// (e.g. stream<record{own R}>) is still rejected too -- a real,
-	// documented deferral: this milestone's transfer only walks the
-	// TOP-LEVEL value, not arbitrary nested own leaves.
 	if elemContainsBorrowHandle(elem, resolve, 0) {
 		return nil, 0, 0, false, fmt.Errorf("stream/future element type contains a borrow handle, which the component-model spec disallows")
-	}
-	if _, isOwn := elem.(binary.OwnDesc); !isOwn && elemContainsResourceHandle(elem, resolve, 0) {
-		return nil, 0, 0, false, fmt.Errorf("stream/future element type contains an own/borrow resource handle, which is not supported by this milestone")
 	}
 	elemSz, err = abi.Size(elem, resolve)
 	if err != nil {
@@ -225,15 +207,69 @@ func isFutureCanonKind(k byte) bool {
 	return false
 }
 
+// copyRealloc keeps the receiving invocation reachable when a rendezvous
+// calls its allocator after the receiving guest's thread has parked.
+func (in *Instance) copyRealloc(ctx context.Context, mod api.Module, fn api.Function, encoding abi.StringEncoding, indirect bool) abi.Realloc {
+	if !indirect {
+		return abi.Realloc{Encoding: encoding}
+	}
+	ctx = resumableTaskContext(ctx, in.activeTask)
+	var realloc abi.Realloc
+	if fn != nil {
+		realloc = reallocOfFunc(ctx, mod, fn)
+	} else if mod != nil {
+		realloc = reallocOf(ctx, mod)
+	}
+	realloc.Encoding = encoding
+	return in.isolateRealloc(realloc)
+}
+
+type streamFutureLayout struct {
+	element         binary.TypeDesc
+	size, alignment uint32
+	numeric         bool
+}
+
+type streamFutureLayoutKey struct {
+	typeIndex uint32
+	future    bool
+}
+
+// A shared graph plan can reuse immutable element layouts across instances.
+type streamFutureLayoutCache struct {
+	mu      sync.Mutex
+	layouts map[streamFutureLayoutKey]streamFutureLayout
+}
+
+func (c *streamFutureLayoutCache) layout(comp *binary.Component, resolve abi.Resolver, isFuture bool, typeIndex uint32) (streamFutureLayout, error) {
+	key := streamFutureLayoutKey{typeIndex: typeIndex, future: isFuture}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if layout, ok := c.layouts[key]; ok {
+		return layout, nil
+	}
+	elem, size, alignment, numeric, err := resolveStreamOrFutureElem(comp, resolve, isFuture, typeIndex)
+	if err != nil {
+		return streamFutureLayout{}, err
+	}
+	layout := streamFutureLayout{element: elem, size: size, alignment: alignment, numeric: numeric}
+	if c.layouts == nil {
+		c.layouts = make(map[streamFutureLayoutKey]streamFutureLayout)
+	}
+	c.layouts[key] = layout
+	return layout, nil
+}
+
 // streamFutureCanonHostFunc is graph.go's computeCanonHostFunc entry point
 // for every stream/future canon (0x0e-0x1b): resolve the element once, then
 // dispatch to the specific builtin builder.
 func streamFutureCanonHostFunc(comp *binary.Component, in *Instance, canon binary.Canon, coreMemTarget func(int) (api.Module, error), coreFuncTarget func(int) (api.Module, string, error)) (hostFuncDef, error) {
 	isFuture := isFutureCanonKind(canon.Kind)
-	elemDesc, elemSz, align, numeric, err := resolveStreamOrFutureElem(comp, in.resolve, isFuture, canon.TypeIdx)
+	layout, err := in.streamFutureLayouts.layout(comp, in.resolve, isFuture, canon.TypeIdx)
 	if err != nil {
 		return hostFuncDef{}, fmt.Errorf("canon %#x: %w", canon.Kind, err)
 	}
+	elemDesc, elemSz, align, numeric := layout.element, layout.size, layout.alignment, layout.numeric
 
 	switch canon.Kind {
 	case binary.CanonKindStreamNew:
@@ -259,7 +295,7 @@ func streamFutureCanonHostFunc(comp *binary.Component, in *Instance, canon binar
 			// nested-driving. See guestTask.promoted.
 			in.mayBlockSync = true
 		}
-		return streamCopyHostFunc(in, side, evCode, elemDesc, elemSz, align, numeric, async, memMod, reallocFn), nil
+		return streamCopyHostFunc(in, side, evCode, elemDesc, elemSz, align, numeric, async, memMod, reallocFn, canonStringEncoding(canon)), nil
 
 	case binary.CanonKindFutureRead, binary.CanonKindFutureWrite:
 		memMod, reallocFn, merr := canonMemoryAndRealloc(canon, coreMemTarget, coreFuncTarget)
@@ -274,7 +310,7 @@ func streamFutureCanonHostFunc(comp *binary.Component, in *Instance, canon binar
 		if !async {
 			in.mayBlockSync = true // see the stream.read/write case above
 		}
-		return futureCopyHostFunc(in, side, evCode, elemDesc, elemSz, align, numeric, async, memMod, reallocFn), nil
+		return futureCopyHostFunc(in, side, evCode, elemDesc, elemSz, align, numeric, async, memMod, reallocFn, canonStringEncoding(canon)), nil
 
 	case binary.CanonKindStreamCancelRead, binary.CanonKindStreamCancelWrite:
 		side, evCode := sideReadable, eventStreamRead
@@ -329,7 +365,7 @@ func requireStreamEnd(in *Instance, name string, i uint32, side endSide, elemDes
 	if se.side != side {
 		panic(fmt.Errorf("component/instance: %s: handle %d is not a %s stream end", name, i, sideName(side)))
 	}
-	if !elemTypesCompatible(se.shared.elemIn, se.shared.elem, in, elemDesc) {
+	if !elemTypesCompatible(se.shared.elemIn, se.shared.elemResolve, se.shared.elem, in, elemDesc) {
 		panic(fmt.Errorf("component/instance: %s: handle %d: stream element type mismatch", name, i))
 	}
 	return se
@@ -345,7 +381,7 @@ func requireFutureEnd(in *Instance, name string, i uint32, side endSide, elemDes
 	if fe.side != side {
 		panic(fmt.Errorf("component/instance: %s: handle %d is not a %s future end", name, i, sideName(side)))
 	}
-	if !elemTypesCompatible(fe.shared.elemIn, fe.shared.elem, in, elemDesc) {
+	if !elemTypesCompatible(fe.shared.elemIn, fe.shared.elemResolve, fe.shared.elem, in, elemDesc) {
 		panic(fmt.Errorf("component/instance: %s: handle %d: future element type mismatch", name, i))
 	}
 	return fe
@@ -356,7 +392,7 @@ func requireFutureEnd(in *Instance, name string, i uint32, side endSide, elemDes
 // sched.drive.
 func wrapSchedErr(name string, err error) error {
 	if errors.Is(err, errAsyncDeadlock) {
-		return fmt.Errorf("component/instance: %s: deadlock: no pending event and the run queue is empty; an import resolved externally requires CallAsync (not yet implemented)", name)
+		return fmt.Errorf("component/instance: %s: deadlock: no pending event and the run queue is empty", name)
 	}
 	return fmt.Errorf("component/instance: %s: %w", name, err)
 }
@@ -368,8 +404,11 @@ func streamNewHostFunc(in *Instance, elemDesc binary.TypeDesc, elemSz, align uin
 	fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
 		requireMayLeave(in, "stream.new")
 		shared := &sharedStream{elem: elemDesc, elemSz: elemSz, align: align, numeric: numeric, elemIn: in}
-		ri := in.resources.addEntry(&streamEnd{side: sideReadable, state: copyIdle, shared: shared})
-		wi := in.resources.addEntry(&streamEnd{side: sideWritable, state: copyIdle, shared: shared})
+		ri, wi, err := in.resources.addEntryPair(&streamEnd{side: sideReadable, state: copyIdle, shared: shared},
+			&streamEnd{side: sideWritable, state: copyIdle, shared: shared})
+		if err != nil {
+			panic(err)
+		}
 		stack[0] = uint64(ri) | uint64(wi)<<32
 	})
 	return hostFuncDef{fn: fn, params: nil, results: []api.ValueType{api.ValueTypeI64}}
@@ -381,8 +420,11 @@ func futureNewHostFunc(in *Instance, elemDesc binary.TypeDesc, elemSz, align uin
 	fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
 		requireMayLeave(in, "future.new")
 		shared := &sharedFuture{elem: elemDesc, elemSz: elemSz, align: align, numeric: numeric, elemIn: in}
-		ri := in.resources.addEntry(&futureEnd{side: sideReadable, state: copyIdle, shared: shared})
-		wi := in.resources.addEntry(&futureEnd{side: sideWritable, state: copyIdle, shared: shared})
+		ri, wi, err := in.resources.addEntryPair(&futureEnd{side: sideReadable, state: copyIdle, shared: shared},
+			&futureEnd{side: sideWritable, state: copyIdle, shared: shared})
+		if err != nil {
+			panic(err)
+		}
 		stack[0] = uint64(ri) | uint64(wi)<<32
 	})
 	return hostFuncDef{fn: fn, params: nil, results: []api.ValueType{api.ValueTypeI64}}
@@ -398,7 +440,8 @@ func futureNewHostFunc(in *Instance, elemDesc binary.TypeDesc, elemSz, align uin
 // stream.drop-readable's trap_if(copying()) fire on a completed-but-
 // undelivered copy, and what makes stream.cancel-read racing a completion
 // deliver COMPLETED instead of CANCELLED.
-func streamCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc binary.TypeDesc, elemSz, align uint32, numeric, async bool, memMod api.Module, reallocFn api.Function) hostFuncDef {
+func streamCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc binary.TypeDesc, elemSz, align uint32, numeric, async bool, memMod api.Module, reallocFn api.Function, encoding abi.StringEncoding) hostFuncDef {
+	indirect := side == sideReadable && usesMemory(elemDesc, in.resolve)
 	name := "stream.write"
 	if side == sideReadable {
 		name = "stream.read"
@@ -432,19 +475,7 @@ func streamCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc b
 		if m == nil {
 			m = mod
 		}
-		// Lazy/nil-safe: a bare stream/future (elemDesc == nil) never
-		// touches memory at all (newGuestBuffer/guestBuffer.read/write
-		// short-circuit before any memory access), so don't force a
-		// mod.ExportedFunction lookup -- and don't panic -- when m is nil
-		// (the calling module genuinely has none, or this canon carries no
-		// memory opt and the runtime caller supplied none).
-		var realloc abi.Realloc
-		if reallocFn != nil {
-			realloc = reallocOfFunc(ctx, reallocFn)
-		} else if m != nil {
-			realloc = reallocOf(ctx, m)
-		}
-
+		realloc := in.copyRealloc(ctx, m, reallocFn, encoding, indirect)
 		buf, err := newGuestBuffer(in, m, realloc, in.resolve, elemDesc, elemSz, align, numeric, ptr, n)
 		if err != nil {
 			panic(fmt.Errorf("component/instance: %s: %w", name, err))
@@ -479,18 +510,20 @@ func streamCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc b
 		e.state = copyCopying
 		var cerr error
 		if side == sideReadable {
-			cerr = e.shared.read(in, buf, onCopy, onCopyDone)
+			cerr = e.shared.read(in, buf, &e.waitable, onCopy, onCopyDone)
 		} else {
-			cerr = e.shared.write(in, buf, onCopy, onCopyDone)
+			cerr = e.shared.write(in, buf, &e.waitable, onCopy, onCopyDone)
 		}
 		if cerr != nil {
 			panic(fmt.Errorf("component/instance: %s: %w", name, cerr))
 		}
-
 		if !e.hasPendingEvent() {
 			if async {
 				stack[0] = uint64(blockedSentinel) // [BLOCKED]
 				return
+			}
+			if t := in.activeTask; t != nil && t.syncImplicit {
+				panic(fmt.Errorf("component/instance: %s: cannot block a synchronous task before returning", name))
 			}
 			// Sync copy: wait_for_pending_event -- split by calling context
 			// (docs/component-model-async-stackful-design.md §4.2,
@@ -512,12 +545,13 @@ func streamCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc b
 			// to waitable.join's/subtask.cancel's in-set trap (§6.3).
 			e.waitablePtr().syncWaiter = true
 			if blk != nil {
-				blk.block(e.hasPendingEvent, false)
+				e.waitablePtr().syncParked, _ = blk.(parkedTask)
+				blk.block(blockCondition{ready: e.hasPendingEvent, callback: ctx}, false)
 			} else if derr := in.sched.drive(e.hasPendingEvent); derr != nil {
-				e.waitablePtr().syncWaiter = false
+				e.waitablePtr().syncWaiter, e.waitablePtr().syncParked = false, nil
 				panic(wrapSchedErr(name, derr))
 			}
-			e.waitablePtr().syncWaiter = false
+			e.waitablePtr().syncWaiter, e.waitablePtr().syncParked = false, nil
 		}
 		ev := e.getPendingEvent() // runs streamEvent: reclaims + flips state
 		stack[0] = uint64(ev.p2)
@@ -529,7 +563,8 @@ func streamCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc b
 // future.write (0x17): the same skeleton as streamCopyHostFunc minus n (core
 // sig (i32, i32) -> i32; buffer length pinned to 1), minus onCopy (no partial
 // progress), and with the raw result as payload (no progress shift).
-func futureCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc binary.TypeDesc, elemSz, align uint32, numeric, async bool, memMod api.Module, reallocFn api.Function) hostFuncDef {
+func futureCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc binary.TypeDesc, elemSz, align uint32, numeric, async bool, memMod api.Module, reallocFn api.Function, encoding abi.StringEncoding) hostFuncDef {
+	indirect := side == sideReadable && usesMemory(elemDesc, in.resolve)
 	name := "future.write"
 	if side == sideReadable {
 		name = "future.read"
@@ -555,19 +590,7 @@ func futureCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc b
 		if m == nil {
 			m = mod
 		}
-		// Lazy/nil-safe: a bare stream/future (elemDesc == nil) never
-		// touches memory at all (newGuestBuffer/guestBuffer.read/write
-		// short-circuit before any memory access), so don't force a
-		// mod.ExportedFunction lookup -- and don't panic -- when m is nil
-		// (the calling module genuinely has none, or this canon carries no
-		// memory opt and the runtime caller supplied none).
-		var realloc abi.Realloc
-		if reallocFn != nil {
-			realloc = reallocOfFunc(ctx, reallocFn)
-		} else if m != nil {
-			realloc = reallocOf(ctx, m)
-		}
-
+		realloc := in.copyRealloc(ctx, m, reallocFn, encoding, indirect)
 		buf, err := newGuestBuffer(in, m, realloc, in.resolve, elemDesc, elemSz, align, numeric, ptr, 1)
 		if err != nil {
 			panic(fmt.Errorf("component/instance: %s: %w", name, err))
@@ -592,14 +615,18 @@ func futureCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc b
 		}
 
 		e.state = copyCopying
+		peerWaiter := e.shared.pendingWaitable
 		var cerr error
 		if side == sideReadable {
-			cerr = e.shared.read(in, buf, onCopyDone)
+			cerr = e.shared.read(in, buf, &e.waitable, onCopyDone)
 		} else {
-			cerr = e.shared.write(in, buf, onCopyDone)
+			cerr = e.shared.write(in, buf, &e.waitable, onCopyDone)
 		}
 		if cerr != nil {
 			panic(fmt.Errorf("component/instance: %s: %w", name, cerr))
+		}
+		if err := peerWaiter.resumeSync(); err != nil {
+			panic(fmt.Errorf("component/instance: %s: resume synchronous peer: %w", name, err))
 		}
 
 		if !e.hasPendingEvent() {
@@ -607,16 +634,20 @@ func futureCopyHostFunc(in *Instance, side endSide, evCode eventCode, elemDesc b
 				stack[0] = uint64(blockedSentinel)
 				return
 			}
+			if t := in.activeTask; t != nil && t.syncImplicit {
+				panic(fmt.Errorf("component/instance: %s: cannot block a synchronous task before returning", name))
+			}
 			// See streamCopyHostFunc's identical split (blk resolved above)
 			// and identical syncWaiter bracket (§6.2).
 			e.waitablePtr().syncWaiter = true
 			if blk != nil {
-				blk.block(e.hasPendingEvent, false)
+				e.waitablePtr().syncParked, _ = blk.(parkedTask)
+				blk.block(blockCondition{ready: e.hasPendingEvent, callback: ctx}, false)
 			} else if derr := in.sched.drive(e.hasPendingEvent); derr != nil {
 				e.waitablePtr().syncWaiter = false
 				panic(wrapSchedErr(name, derr))
 			}
-			e.waitablePtr().syncWaiter = false
+			e.waitablePtr().syncWaiter, e.waitablePtr().syncParked = false, nil
 		}
 		ev := e.getPendingEvent()
 		stack[0] = uint64(ev.p2)
@@ -648,7 +679,11 @@ func streamDropHostFunc(in *Instance, side endSide, elemDesc binary.TypeDesc) ho
 			}
 			panic(fmt.Errorf("component/instance: %s: stream end %d: cannot %s busy stream", name, i, verb))
 		}
+		peerWaiter := e.shared.pendingWaitable
 		e.shared.drop() // counterpart's parked copy => DROPPED event
+		if err := peerWaiter.resumeSync(); err != nil {
+			panic(fmt.Errorf("component/instance: %s: resume synchronous peer: %w", name, err))
+		}
 		e.dropWaitable()
 		in.resources.removeEntry(i)
 	})
@@ -697,7 +732,7 @@ func cancelCopyHostFunc(in *Instance, isFuture bool, side endSide, evCode eventC
 	}
 	name := kind + "." + dir
 
-	fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
+	fn := api.GoModuleFunc(func(ctx context.Context, _ api.Module, stack []uint64) {
 		requireMayLeave(in, name)
 		// See streamCopyHostFunc's identical early requireNotSyncImplicit classification.
 		var blk taskBlocker
@@ -757,7 +792,7 @@ func cancelCopyHostFunc(in *Instance, isFuture bool, side endSide, evCode eventC
 				// above) and identical syncWaiter bracket (§6.2).
 				w.syncWaiter = true
 				if blk != nil {
-					blk.block(hasPending, false)
+					blk.block(blockCondition{ready: hasPending, callback: ctx}, false)
 				} else if derr := in.sched.drive(hasPending); derr != nil {
 					w.syncWaiter = false
 					panic(wrapSchedErr(name, derr))

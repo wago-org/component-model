@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/wago-org/component-model/internal/abi"
+	api "github.com/wago-org/component-model/internal/engine"
 )
 
 // callbackCode is the reference's CallbackCode (definitions.py ~2205): the
@@ -43,6 +44,30 @@ func unpackCallbackResult(packed uint32) (callbackCode, uint32, error) {
 		return 0, 0, fmt.Errorf("unsupported callback code %d (packed %#x)", code, packed)
 	}
 	return callbackCode(code), packed >> 4, nil
+}
+
+// Imported core module signatures may only be available once the graph binds
+// the provider. Check the actual entry and callback before creating any tasks.
+func validateBoundAsyncLift(be *boundExport) error {
+	if be.flattenErr != nil {
+		return fmt.Errorf("flatten func type: %w", be.flattenErr)
+	}
+	if be.coreFn == nil {
+		return fmt.Errorf("core function %q not found", be.funcName)
+	}
+	var results []string
+	if be.asyncCallback {
+		results = []string{"i32"}
+	}
+	if err := api.RequireFunctionSignature(be.coreFn.Definition(), be.coreParamsWant, results); err != nil {
+		return fmt.Errorf("canon lift core function %q: %w", be.funcName, err)
+	}
+	if be.asyncCallback {
+		if err := api.RequireFunctionSignature(be.callbackFn.Definition(), []string{"i32", "i32", "i32"}, results); err != nil {
+			return fmt.Errorf("canonical option `callback` core function %q: %w", be.callbackFuncName, err)
+		}
+	}
+	return nil
 }
 
 // invokeAsyncCallback is invoke's counterpart for an async lift with a
@@ -105,25 +130,20 @@ func (in *Instance) invokeAsyncCallback(ctx context.Context, be *boundExport, ex
 		in.reapParkedGoroutines() // a trap may strand OTHER parked promoted segments (delegated callees)
 		return nil, err
 	}
-	if err := in.sched.drive(func() bool { return gt.done }); err != nil {
+	// A synchronous caller waits for the task's result, not for its implicit
+	// callback thread to exit. The thread may remain parked after task.return
+	// (for example, by returning YIELD forever); it stays registered with the
+	// shared scheduler and can be resumed by a later call.
+	if err := in.sched.drive(func() bool { return t.state == taskResolved }); err != nil {
 		in.reapParkedGoroutines()
 		if errors.Is(err, errAsyncDeadlock) {
-			return nil, fmt.Errorf("component/instance: export %q: deadlock: the async task is suspended but the run queue is empty and no parked task is ready; an import resolved externally requires CallAsync (not yet implemented)", exportName)
+			return nil, fmt.Errorf("component/instance: export %q: deadlock: the async task is suspended but the run queue is empty and no parked task is ready; use Invoke or CallAsync for external host completions", exportName)
 		}
 		return nil, err
 	}
 	if gt.err != nil {
 		in.reapParkedGoroutines()
 		return nil, gt.err
-	}
-	// Feature 1 (docs/component-model-async-final3-fable.md §1.5): drain
-	// every already-ready parked task to quiescence before returning --
-	// e.g. sync-streams' promoted $C.get/$C.set run to EXIT (and their
-	// segment goroutines exit) here, not left dangling past this invoke's
-	// return. A no-op whenever nothing is ready.
-	if err := in.sched.drainReady(); err != nil {
-		in.reapParkedGoroutines()
-		return nil, err
 	}
 	return t.result, nil
 }
@@ -161,7 +181,7 @@ func (in *Instance) invokeStackful(ctx context.Context, be *boundExport, exportN
 		in.reapParkedGoroutines() // a trap may strand OTHER parked tasks (delegated callees)
 		return nil, err
 	}
-	if err := in.sched.drive(func() bool { return st.done }); err != nil {
+	if err := in.sched.drive(func() bool { return st.done && t.state == taskResolved }); err != nil {
 		in.reapParkedGoroutines()
 		if errors.Is(err, errAsyncDeadlock) {
 			return nil, fmt.Errorf("component/instance: export %q: wasm trap: deadlock detected: event loop cannot make further progress", exportName)
@@ -172,7 +192,7 @@ func (in *Instance) invokeStackful(ctx context.Context, be *boundExport, exportN
 		in.reapParkedGoroutines()
 		return nil, st.err
 	}
-	// See invokeAsyncCallback's identical drainReady call.
+	// Finish any event-driven handoffs made ready by the completed call.
 	if err := in.sched.drainReady(); err != nil {
 		in.reapParkedGoroutines()
 		return nil, err

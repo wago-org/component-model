@@ -39,7 +39,7 @@ func TestLoadAndStoreRejectWrappingRangesWithoutPanicking(t *testing.T) {
 
 func TestStringRangeRejectsPointerOverflowWithoutPanicking(t *testing.T) {
 	assertReturnsErrorWithoutPanic(t, func() error {
-		_, err := loadStringFromRange(make([]byte, 8), math.MaxUint32-3, 8)
+		_, err := UTF8.loadStringFromRange(make([]byte, 8), math.MaxUint32-3, 8)
 		return err
 	})
 }
@@ -51,7 +51,7 @@ func TestCheckedByteLengthRejectsOverflow(t *testing.T) {
 }
 
 func TestZeroSizedListRejectsExcessiveElementCount(t *testing.T) {
-	_, err := loadListFromRange(nil, 0, maxListElements+1, bintype.RecordDesc{}, nil)
+	_, err := (memoryLoader{StringEncoding: UTF8}).loadListFromRange(nil, 0, maxListElements+1, bintype.RecordDesc{}, nil)
 	if err == nil {
 		t.Fatal("loadListFromRange accepted excessive zero-sized list")
 	}

@@ -71,8 +71,9 @@ func TestGraphInitializationFailureClosesHostResources(t *testing.T) {
 				t.Errorf("destructed resources = %v, want both resources exactly once", dropped)
 			}
 			for _, file := range files {
-				if _, statErr := file.Stat(); statErr == nil || file.Fd() != ^uintptr(0) {
-					t.Errorf("resource %s after failed initialization = %v, want closed", filepath.Base(file.Name()), statErr)
+				var buf [1]byte
+				if _, readErr := file.Read(buf[:]); !errors.Is(readErr, os.ErrClosed) || file.Fd() != ^uintptr(0) {
+					t.Errorf("resource %s after failed initialization = %v, want closed", filepath.Base(file.Name()), readErr)
 				}
 			}
 			if cleanupFails && !errors.Is(err, cleanupErr) {

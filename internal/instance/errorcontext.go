@@ -34,7 +34,7 @@ func (*errorContext) entryKind() entryKind { return entryErrorContext }
 // live) and keeps the real message -- the spec's sanctioned "host-defined
 // transformation" (= identity) on the non-deterministic branch, and far
 // better diagnostics.
-func errorContextNewHostFunc(in *Instance, memMod api.Module) hostFuncDef {
+func errorContextNewHostFunc(in *Instance, memMod api.Module, encoding abi.StringEncoding) hostFuncDef {
 	fn := api.GoModuleFunc(func(_ context.Context, mod api.Module, stack []uint64) {
 		requireMayLeave(in, "error-context.new")
 		m := memMod
@@ -52,12 +52,16 @@ func errorContextNewHostFunc(in *Instance, memMod api.Module) hostFuncDef {
 		// LiftFlat directly from the two stack args, exactly as
 		// task.return's own flat-result lift does (async_builtins.go).
 		coreVals := []abi.CoreValue{{Kind: "i32", Bits: uint64(ptr)}, {Kind: "i32", Bits: uint64(length)}}
-		s, err := abi.LiftFlat(coreVals, binary.PrimitiveDesc{Prim: "string"}, nil, mem)
+		s, err := encoding.LiftFlat(coreVals, binary.PrimitiveDesc{Prim: "string"}, nil, mem)
 		if err != nil {
 			panic(fmt.Errorf("component/instance: error-context.new: load message: %w", err))
 		}
 		msg, _ := s.(string)
-		stack[0] = uint64(in.resources.addEntry(&errorContext{debugMessage: msg}))
+		handle, err := in.resources.addEntry(&errorContext{debugMessage: msg})
+		if err != nil {
+			panic(err)
+		}
+		stack[0] = uint64(handle)
 	})
 	return hostFuncDef{fn: fn, params: []api.ValueType{api.ValueTypeI32, api.ValueTypeI32}, results: []api.ValueType{api.ValueTypeI32}}
 }
@@ -65,7 +69,7 @@ func errorContextNewHostFunc(in *Instance, memMod api.Module) hostFuncDef {
 // errorContextDebugMessageHostFunc backs error-context.debug-message
 // (CanonKindErrorContextDebugMessage, 0x1d). Core sig (i:i32, ptr:i32) -> ():
 // kind-trap lookup; store_string(cx, msg, ptr) via the canon's memory/realloc.
-func errorContextDebugMessageHostFunc(in *Instance, memMod api.Module, reallocFn api.Function) hostFuncDef {
+func errorContextDebugMessageHostFunc(in *Instance, memMod api.Module, reallocFn api.Function, encoding abi.StringEncoding) hostFuncDef {
 	fn := api.GoModuleFunc(func(ctx context.Context, mod api.Module, stack []uint64) {
 		requireMayLeave(in, "error-context.debug-message")
 		m := memMod
@@ -82,10 +86,13 @@ func errorContextDebugMessageHostFunc(in *Instance, memMod api.Module, reallocFn
 		if !ok {
 			panic(fmt.Errorf("component/instance: error-context.debug-message: calling module has no memory"))
 		}
-		realloc := reallocOf(ctx, m)
+		var realloc abi.Realloc
 		if reallocFn != nil {
-			realloc = reallocOfFunc(ctx, reallocFn)
+			realloc = reallocOfFunc(ctx, m, reallocFn)
+		} else {
+			realloc = reallocOf(ctx, m)
 		}
+		realloc.Encoding = encoding
 		if err := abi.Store(mem, ptr, binary.PrimitiveDesc{Prim: "string"}, ec.debugMessage, nil, realloc); err != nil {
 			panic(fmt.Errorf("component/instance: error-context.debug-message: store: %w", err))
 		}

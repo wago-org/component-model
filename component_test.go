@@ -5,9 +5,11 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,6 +25,414 @@ import (
 //
 //go:embed testdata/adder.wasm
 var adderWasm []byte
+
+//go:embed testdata/map.wasm
+var mapWasm []byte
+
+//go:embed testdata/fixed_length_list.wasm
+var fixedLengthListWasm []byte
+
+//go:embed testdata/deep-component.wasm
+var deepComponentWasm []byte
+
+//go:embed testdata/inline-child-exports.wasm
+var inlineChildExportsWasm []byte
+
+//go:embed testdata/nested-component-start.wasm
+var nestedComponentStartWasm []byte
+
+func TestPreparedImportsMatchBinaryMetadata(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	prepared, err := rt.Prepare(ctx, declaredHostEnclosingResource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Close()
+	want := []component.Import{{Name: "host", Kind: component.ImportInstance, Implements: "example:host/outer@1.0.0"}}
+	standalone, err := component.Imports(declaredHostEnclosingResource)
+	if err != nil || !reflect.DeepEqual(standalone, want) {
+		t.Fatalf("binary imports = (%v, %v), want %v", standalone, err, want)
+	}
+	got := prepared.Imports()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("prepared imports = %v, want %v", got, want)
+	}
+	got[0].Name = "changed"
+	if again := prepared.Imports(); !reflect.DeepEqual(again, want) {
+		t.Fatalf("mutating metadata changed the prepared imports: %v", again)
+	}
+}
+
+func TestPreparedImportMembers(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	prepared, err := rt.Prepare(ctx, declaredHostNestedResource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Close()
+	for _, tc := range []struct {
+		path string
+		want []component.ImportMember
+	}{
+		{"store", []component.ImportMember{{Name: "item", Kind: component.ImportType}, {Name: "make", Kind: component.ImportFunction}}},
+		{"ops", []component.ImportMember{{Name: "nested", Kind: component.ImportInstance}}},
+		{"ops#nested", []component.ImportMember{{Name: "check", Kind: component.ImportFunction}, {Name: "item", Kind: component.ImportType}}},
+		{"ops#nested#check", nil},
+		{"unknown", nil},
+	} {
+		if got := prepared.ImportMembers(tc.path); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("members of %q = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestPreparedExportsMatchBinaryMetadata(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	prepared, err := rt.Prepare(ctx, inlineChildExportsWasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Close()
+	wantNames, err := component.ExportNames(inlineChildExportsWasm)
+	if err != nil || len(wantNames) == 0 {
+		t.Fatalf("reading fixture export names = %v, %v", wantNames, err)
+	}
+	names := prepared.ExportNames()
+	if !reflect.DeepEqual(names, wantNames) {
+		t.Fatalf("prepared export names = %v, want %v", names, wantNames)
+	}
+	names[0] = "changed"
+	if again := prepared.ExportNames(); !reflect.DeepEqual(again, wantNames) {
+		t.Fatalf("mutating the returned slice changed the prepared names: %v", again)
+	}
+	want, err := component.InterfaceExports(inlineChildExportsWasm)
+	if err != nil || len(want) == 0 {
+		t.Fatalf("reading fixture interface exports = %v, %v", want, err)
+	}
+	got := prepared.InterfaceExports()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("prepared interface exports = %v, want %v", got, want)
+	}
+	got[0].Name = "changed"
+	if again := prepared.InterfaceExports(); !reflect.DeepEqual(again, want) {
+		t.Fatalf("mutating the returned slice changed the prepared exports: %v", again)
+	}
+}
+
+//go:embed testdata/component-start.wasm
+var componentStartWasm []byte
+
+func TestComponentStartRunsForEveryPreparedInstance(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	prepared, err := rt.Prepare(ctx, componentStartWasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Close()
+	for i := 0; i < 2; i++ {
+		err = prepared.WithInstance(ctx, func(in *component.Instance) error {
+			results, err := in.Invoke(ctx, "phase")
+			if err != nil {
+				return err
+			}
+			if len(results) != 1 || results[0] != uint32(1) {
+				return fmt.Errorf("phase = %v, want [1]", results)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+//go:embed testdata/ordered-component-start.wasm
+var orderedComponentStartWasm []byte
+
+//go:embed testdata/nested-start-order.wasm
+var nestedStartOrderWasm []byte
+
+func TestComponentStartKeepsInstantiationOrder(t *testing.T) {
+	for _, fixture := range []struct {
+		name string
+		wasm []byte
+		want []uint32
+	}{
+		{"root-start", orderedComponentStartWasm, []uint32{1, 2, 3, 1}},
+		{"nested-start", nestedStartOrderWasm, []uint32{1, 3}},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			ctx := context.Background()
+			rt, err := component.NewRuntime(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rt.Close()
+			var phases []uint32
+			mark := component.WithHostProcedure("mark", "", func(_ context.Context, phase uint32) error {
+				phases = append(phases, phase)
+				return nil
+			})
+			err = rt.WithInstance(ctx, fixture.wasm, func(*component.Instance) error {
+				if !reflect.DeepEqual(phases, fixture.want) {
+					return fmt.Errorf("observed start order %v, want %v", phases, fixture.want)
+				}
+				return nil
+			}, mark)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestComponentStartTrapSkipsLaterInstantiations(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	var phases []uint32
+	trap := errors.New("startup failed")
+	mark := component.WithHostProcedure("mark", "", func(_ context.Context, phase uint32) error {
+		phases = append(phases, phase)
+		if phase == 2 {
+			return trap
+		}
+		return nil
+	})
+	called := false
+	err = rt.WithInstance(ctx, orderedComponentStartWasm, func(*component.Instance) error {
+		called = true
+		return nil
+	}, mark)
+	if called || !errors.Is(err, trap) || !reflect.DeepEqual(phases, []uint32{1, 2}) {
+		t.Fatalf("start failure = %v, callback called = %v, phases = %v", err, called, phases)
+	}
+}
+
+//go:embed testdata/component-start-value.wasm
+var componentStartValueWasm []byte
+
+//go:embed testdata/nested-start-value.wasm
+var nestedStartValueWasm []byte
+
+func TestComponentStartExportsValue(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	step := component.WithHostFunction("step", "", func(_ context.Context, value uint32) (uint32, error) {
+		return value + 1, nil
+	})
+	err = rt.WithInstance(ctx, componentStartValueWasm, func(in *component.Instance) error {
+		value, ok := in.ExportedValue("output")
+		if !ok || value != uint32(42) {
+			return fmt.Errorf("output = %v, %v, want 42", value, ok)
+		}
+		return nil
+	}, component.WithValue("input", uint32(41)), step)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestComponentStartPassesValueToNestedInstance(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	transform := component.WithHostFunction("transform", "", func(_ context.Context, value string) (string, error) {
+		return value + " world", nil
+	})
+	var observed string
+	observe := component.WithHostProcedure("observe", "", func(_ context.Context, value string) error {
+		observed = value
+		return nil
+	})
+	err = rt.WithInstance(ctx, nestedStartValueWasm, func(*component.Instance) error {
+		if observed != "hello world" {
+			return fmt.Errorf("observed %q, want hello world", observed)
+		}
+		return nil
+	}, component.WithValue("input", "hello"), transform, observe)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+//go:embed testdata/component-start-value-alias.wasm
+var componentStartValueAliasWasm []byte
+
+//go:embed testdata/component-start-inline-alias.wasm
+var componentStartInlineAliasWasm []byte
+
+func TestComponentStartConsumesAliasedValue(t *testing.T) {
+	for _, fixture := range []struct {
+		name string
+		wasm []byte
+		want uint32
+	}{
+		{"child-result", componentStartValueAliasWasm, 42},
+		{"nested-inline", componentStartInlineAliasWasm, 41},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			ctx := context.Background()
+			rt, err := component.NewRuntime(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rt.Close()
+			var observed uint32
+			observe := component.WithHostProcedure("observe", "", func(_ context.Context, value uint32) error {
+				observed = value
+				return nil
+			})
+			increment := component.WithHostFunction("increment", "", func(_ context.Context, value uint32) (uint32, error) {
+				return value + 1, nil
+			})
+			err = rt.WithInstance(ctx, fixture.wasm, func(*component.Instance) error {
+				if observed != fixture.want {
+					return fmt.Errorf("observed %d, want %d", observed, fixture.want)
+				}
+				return nil
+			}, component.WithValue("input", uint32(41)), increment, observe)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestNestedComponentStartCannotBeSkipped(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	called := false
+	err = rt.WithInstance(ctx, nestedComponentStartWasm, func(*component.Instance) error {
+		called = true
+		return nil
+	})
+	if called || err == nil || !strings.Contains(err.Error(), "unreachable") {
+		t.Fatalf("WithInstance called = %v, error = %v, want nested start trap", called, err)
+	}
+}
+
+func TestInlineInstanceReexportsChildFunction(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	err = rt.WithInstance(ctx, inlineChildExportsWasm, func(in *component.Instance) error {
+		paths := []string{
+			"api#value",
+			"api#child#value",
+			"api#child#inner#value",
+			"api#group#value",
+			"api#proxy#value",
+			"api#proxy#again",
+			"forwarded",
+		}
+		sort.Strings(paths)
+		names := in.FunctionExports()
+		if !reflect.DeepEqual(names, paths) {
+			return fmt.Errorf("function exports = %v, want %v", names, paths)
+		}
+		for _, path := range names {
+			got, err := in.Invoke(ctx, path)
+			if err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(got, []component.Value{uint32(42)}) {
+				t.Errorf("%s = %v, want [42]", path, got)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEmbeddedRuntimePassesMapEntriesInOrder(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	entries := []component.Value{
+		[]component.Value{"alpha", uint32(1)},
+		[]component.Value{"beta", uint32(2)},
+		[]component.Value{"alpha", uint32(3)},
+	}
+	results, err := rt.Call(ctx, mapWasm, "echo", entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []component.Value{entries}; !reflect.DeepEqual(results, want) {
+		t.Fatalf("echo = %#v, want %#v", results, want)
+	}
+	entries[0].([]component.Value)[0] = strings.Repeat("α", 40000)
+	entries[1].([]component.Value)[0] = strings.Repeat("b", 80000)
+	results, err = rt.Call(ctx, mapWasm, "echo", entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(results, []component.Value{entries}) {
+		t.Fatal("echo changed map entries while growing guest memory")
+	}
+}
+
+func TestEmbeddedRuntimePassesFixedLengthListInline(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	values := []component.Value{uint32(11), uint32(22), uint32(33)}
+	results, err := rt.Call(ctx, fixedLengthListWasm, "sum", values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []component.Value{uint32(66)}; !reflect.DeepEqual(results, want) {
+		t.Fatalf("sum = %#v, want %#v", results, want)
+	}
+	if _, err := rt.Call(ctx, fixedLengthListWasm, "sum", values[:2]); err == nil || !strings.Contains(err.Error(), "expected 3 elements") {
+		t.Fatalf("short fixed-length list error = %v", err)
+	}
+}
 
 type registerFunc func(*wago.Registrar) error
 
@@ -98,9 +508,26 @@ func pluginSet(t testing.TB, providers []wago.PluginProvider, config json.RawMes
 }
 
 func loadService(t testing.TB, config json.RawMessage) (*wago.Runtime, *wagoplugin.Ref[component.Service]) {
+	return loadServiceWithLimits(t, config, component.CoreLimits{})
+}
+
+func loadServiceWithLimits(t testing.TB, config json.RawMessage, limits component.CoreLimits) (*wago.Runtime, *wagoplugin.Ref[component.Service]) {
 	t.Helper()
 	var ref *wagoplugin.Ref[component.Service]
-	providers := []wago.PluginProvider{component.Provider(), consumerProvider(&ref)}
+	provider := component.Provider()
+	for i := range provider.Definition.Authorities {
+		request := &provider.Definition.Authorities[i]
+		if request.Name != wago.AuthorityCoreInstanceInstantiate {
+			continue
+		}
+		if limits.Instances != 0 {
+			request.Scope.MaxInstances = limits.Instances
+		}
+		if limits.MemoryBytes != 0 {
+			request.Scope.MaxMemoryBytes = limits.MemoryBytes
+		}
+	}
+	providers := []wago.PluginProvider{provider, consumerProvider(&ref)}
 	rt := wago.NewRuntime()
 	if err := rt.LoadPlugins(context.Background(), pluginSet(t, providers, config)); err != nil {
 		_ = rt.Close()
@@ -361,5 +788,244 @@ func TestManifestMetadataMatchesProviderDefinition(t *testing.T) {
 	}
 	if _, err := wago.DecodeProviderCatalog(got); err != nil {
 		t.Fatalf("%s: %v", wago.ProviderCatalogFile, err)
+	}
+}
+
+func TestEmbeddedRuntimeCallsComponent(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := rt.Call(ctx, adderWasm, "component:adder/calc#add", uint32(2), uint32(3))
+	if err != nil || !reflect.DeepEqual(got, []component.Value{uint32(5)}) {
+		t.Fatalf("Call = %v, %v", got, err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Call(ctx, adderWasm, "component:adder/calc#add", uint32(2), uint32(3)); err == nil {
+		t.Fatal("call succeeded after Close")
+	}
+}
+
+func TestPreparedComponentCallsCopiedBinary(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	wasm := append([]byte(nil), adderWasm...)
+	prepared, err := rt.Prepare(ctx, wasm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Close()
+	clear(wasm)
+	for _, x := range []uint32{2, 9} {
+		got, err := prepared.Call(ctx, "component:adder/calc#add", x, uint32(3))
+		if err != nil || !reflect.DeepEqual(got, []component.Value{x + 3}) {
+			t.Fatalf("Call = %v, %v", got, err)
+		}
+	}
+	if err := prepared.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepared.WithInstance(ctx, func(*component.Instance) error {
+		t.Error("called back after Close")
+		return nil
+	}); err == nil {
+		t.Fatal("WithInstance succeeded after Close")
+	}
+	if _, err := rt.Prepare(ctx, wasm); err == nil {
+		t.Fatal("Prepare accepted an invalid component header")
+	}
+	invalidTypeSection := append(append([]byte(nil), adderWasm[:8]...), 7, 1, 1)
+	if _, err := rt.Prepare(ctx, invalidTypeSection); err == nil {
+		t.Fatal("Prepare accepted a component with a truncated type declaration")
+	}
+}
+
+func TestEmbeddedRuntimeRejectsForeignCompiledCacheEntries(t *testing.T) {
+	ctx := context.Background()
+	first, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	cache := component.NewCompileCache()
+	defer cache.Close(ctx)
+	instantiate := func(*component.Instance) error { return nil }
+	options := component.WithCompileCache(cache)
+	if err := first.WithInstance(ctx, adderWasm, instantiate, options); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.WithInstance(ctx, adderWasm, instantiate, options); err == nil || !strings.Contains(err.Error(), "compiled module belongs to another runtime") {
+		t.Fatalf("foreign compiled cache entry = %v", err)
+	}
+}
+
+func TestEmbeddedRuntimeInstantiatesDeepComponent(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	got, err := rt.Call(ctx, deepComponentWasm, "get")
+	if err != nil || !reflect.DeepEqual(got, []component.Value{uint32(42)}) {
+		t.Fatalf("deep component returned %v, %v, want [42]", got, err)
+	}
+}
+
+func TestGraphCompilesAndClosesEachCoreModuleOnce(t *testing.T) {
+	ctx := context.Background()
+	definition := testDefinition("example.com/module-lifetime")
+	definition.Authorities = []wago.AuthorityRequest{
+		{Name: wago.AuthorityModuleCompileObserve, Mode: wago.AuthorityRequired, Reason: "record compiled component modules"},
+		{Name: wago.AuthorityModuleCloseObserve, Mode: wago.AuthorityRequired, Reason: "record closed component modules"},
+	}
+	var compiled, closed []wago.ModuleIdentity
+	observer := wago.PluginProvider{Definition: definition, New: func() wago.Plugin {
+		return registerFunc(func(reg *wago.Registrar) error {
+			compiles, err := reg.ModuleCompileObserver()
+			if err != nil {
+				return err
+			}
+			if err := compiles.Observe(func(event wago.ModuleCompiledEvent) {
+				compiled = append(compiled, event.Module.Identity())
+			}); err != nil {
+				return err
+			}
+			closes, err := reg.ModuleCloseObserver()
+			if err != nil {
+				return err
+			}
+			return closes.Observe(func(event wago.ModuleCloseEvent) {
+				closed = append(closed, event.Module.Identity())
+			})
+		})
+	}}
+
+	var ref *wagoplugin.Ref[component.Service]
+	set := pluginSet(t, []wago.PluginProvider{component.Provider(), observer, consumerProvider(&ref)}, nil)
+	for i := range set.Selections {
+		if set.Selections[i].ID == definition.ID {
+			for _, request := range definition.Authorities {
+				set.Selections[i].Grants = append(set.Selections[i].Grants, wago.AuthorityGrant{Name: request.Name})
+			}
+		}
+	}
+	rt := wago.NewRuntime()
+	defer rt.Close()
+	if err := rt.LoadPlugins(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	err := ref.With(func(service component.Service) error {
+		return service.WithInstance(ctx, deepComponentWasm, func(in *component.Instance) error {
+			got, err := in.Invoke(ctx, "get")
+			if err != nil || !reflect.DeepEqual(got, []component.Value{uint32(42)}) {
+				return fmt.Errorf("deep component returned %v, %v, want [42]", got, err)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compiled) != 1 || !reflect.DeepEqual(compiled, closed) || compiled[0].IsZero() {
+		t.Fatalf("compiled %d modules and closed %d, want one matching lifecycle", len(compiled), len(closed))
+	}
+}
+
+func TestEmbeddedRuntimeAppliesCoreMemoryLimit(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntimeWithLimits(ctx, component.CoreLimits{MemoryBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	err = rt.WithInstance(ctx, mapWasm, func(*component.Instance) error {
+		t.Fatal("instantiated a component beyond the core memory limit")
+		return nil
+	})
+	if !errors.Is(err, wago.ErrPermissionDenied) {
+		t.Fatalf("memory limit error = %v, want permission denied", err)
+	}
+}
+
+//go:embed testdata/forward-import-group.wasm
+var forwardImportGroupWasm []byte
+
+func TestForwardImportGroupDoesNotUseCoreInstanceSlot(t *testing.T) {
+	ctx := context.Background()
+	rt, err := component.NewRuntimeWithLimits(ctx, component.CoreLimits{Instances: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	err = rt.WithInstance(ctx, forwardImportGroupWasm, func(in *component.Instance) error {
+		out, err := in.Invoke(ctx, "run")
+		if err != nil {
+			return err
+		}
+		if len(out) != 1 || out[0] != uint32(42) {
+			return fmt.Errorf("forwarded result = %v, want 42", out)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+//go:embed testdata/forward-mixed-import-group.wasm
+var forwardMixedImportGroupWasm []byte
+
+//go:embed testdata/forward-mixed-import-group-portable.wasm
+var forwardMixedImportGroupPortableWasm []byte
+
+func TestForwardMixedImportGroupSharesCoreObjects(t *testing.T) {
+	checkForwardMixedImportGroup(t, forwardMixedImportGroupPortableWasm)
+}
+
+func TestForwardMixedImportGroupSharesExceptionTag(t *testing.T) {
+	if !wago.SupportedFeatures().IsEnabled(wago.CoreFeatureExceptionHandling) {
+		t.Skip("the core runtime does not support exception tags on this target")
+	}
+	checkForwardMixedImportGroup(t, forwardMixedImportGroupWasm)
+}
+
+func checkForwardMixedImportGroup(t *testing.T, wasm []byte) {
+	t.Helper()
+	ctx := context.Background()
+	rt, err := component.NewRuntimeWithLimits(ctx, component.CoreLimits{Instances: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	err = rt.WithInstance(ctx, wasm, func(in *component.Instance) error {
+		for _, check := range []struct {
+			name string
+			want uint32
+		}{{"run", 11}, {"read", 16}} {
+			out, err := in.Invoke(ctx, check.name)
+			if err != nil {
+				return err
+			}
+			if len(out) != 1 || out[0] != check.want {
+				return fmt.Errorf("%s = %v, want %d", check.name, out, check.want)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

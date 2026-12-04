@@ -72,9 +72,9 @@ func TestStoreLoadStreamFutureErrorContextRoundTrip(t *testing.T) {
 		if err := storeValue(mem, 0, d, uint32(42), nil, okRealloc); err != nil {
 			t.Fatalf("storeValue(%T): %v", d, err)
 		}
-		v, err := loadValue(mem, 0, d, nil)
+		v, err := (memoryLoader{StringEncoding: UTF8}).loadValue(mem, 0, d, nil)
 		if err != nil {
-			t.Fatalf("loadValue(%T): %v", d, err)
+			t.Fatalf("(memoryLoader{StringEncoding: UTF8}).loadValue(%T): %v", d, err)
 		}
 		if v.(uint32) != 42 {
 			t.Errorf("round trip (%T) = %v, want 42", d, v)
@@ -216,7 +216,7 @@ func TestStreamFutureDescKind(t *testing.T) {
 
 // TestFlattenUnknownPrimitiveStillErrors is a guard-rail: adding the
 // "error-context" case to flattenPrimitive/lowerPrimitiveCore/
-// liftScalarPrimitive must not accidentally turn the default branch into a
+// LiftScalarPrimitive must not accidentally turn the default branch into a
 // no-op for genuinely unknown primitive names.
 func TestFlattenUnknownPrimitiveStillErrors(t *testing.T) {
 	_, err := Flatten(binary.PrimitiveDesc{Prim: "not-a-real-prim"}, noResolver)
