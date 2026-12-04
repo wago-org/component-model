@@ -45,7 +45,8 @@ const (
 // TypeSpaceEntry is one entry in the component's full type index space.
 // Exactly one of Def, Alias, Import is meaningful, selected by Kind.
 type TypeSpaceEntry struct {
-	Kind TypeSpaceEntryKind
+	Kind  TypeSpaceEntryKind
+	depth uint8 // structural value depth, computed in declaration order
 
 	// Def is the index into Types, valid when Kind == TypeSpaceDef.
 	Def uint32
@@ -70,22 +71,9 @@ const maxTypeAliasDepth = 32
 // than indexing Types directly (which only covers type-section entries and
 // misresolves the moment any alias or type import precedes a deftype).
 //
-// It follows alias chains where this decoder has enough structure to do so:
-// an "export" alias (TargetKind 0x00) naming a type-sort entry inline-exported
-// by one of this component's own instances (Instances, section 5, Kind
-// 0x01), and a self-referential "outer" alias (TargetKind 0x02, OuterCount
-// 0) into this same component's TypeSpace. Anything else this decoder
-// cannot follow structurally -- most notably a type exported from an
-// *imported* instance (the common real-guest shape, e.g. `alias export
-// $streams "output-stream" (type $ot)`; this package does not decode nested
-// type declarations inside an imported instance type) or an alias into a
-// genuinely enclosing (nested-component) scope -- fails loud with an error
-// naming the index and the reason, rather than returning a zero value or
-// panicking. That is the correct outcome for such an index: as documented
-// on OwnDesc/BorrowDesc, own/borrow handle types only ever use their
-// ResourceType index as an opaque tag (never dereferenced through a
-// resolver), so a real guest built this way still instantiates and runs --
-// see internal/component/instance's package doc.
+// It follows type exports from local inline instances and imported
+// interfaces. Imported interface types are resolved in the declaring scope
+// before being used by the component.
 //
 // For a Component that was not produced by Decode (TypeSpace left empty --
 // the common shape for hand-built binary.Component values in tests), idx is
@@ -127,9 +115,10 @@ func (c *Component) resourceDefIndexDepth(idx uint32, depth int) uint32 {
 		}
 	case TypeSpaceAlias:
 		if int(entry.Alias) < len(c.Aliases) {
+			al := c.Aliases[entry.Alias]
 			// A self "outer" type alias (OuterCount 0) names another index in
 			// this same TypeSpace -- follow it, as resolveTypeDepth does.
-			if al := c.Aliases[entry.Alias]; al.Sort == 0x03 && al.TargetKind == 0x02 && al.OuterCount == 0 {
+			if al.Sort == 0x03 && al.TargetKind == 0x02 && al.OuterCount == 0 {
 				return c.resourceDefIndexDepth(al.OuterIndex, depth+1)
 			}
 		}
@@ -207,25 +196,58 @@ func (c *Component) resolveTypeDepth(idx uint32, depth int) (TypeDesc, error) {
 func (c *Component) resolveAlias(al AliasDef, idx uint32, depth int) (TypeDesc, error) {
 	switch al.TargetKind {
 	case 0x00: // export
-		// The only export-alias target this decoder can follow structurally
-		// is one of this component's own inline-export instances (Instances,
-		// section 5, Kind == 0x01): its Exports list directly names a
-		// sortidx, so a type-sort export within it is just another index
-		// into this same TypeSpace. An alias exporting from an *imported*
-		// instance -- the common real-guest shape -- cannot be followed:
-		// this decoder does not retain the imported instance type's nested
-		// declarations (see the package doc on instance.go).
-		if int(al.InstanceIdx) < len(c.Instances) {
-			inst := c.Instances[al.InstanceIdx]
-			if inst.Kind == 0x01 {
-				for _, ie := range inst.Exports {
-					if ie.Name == al.Name && ie.Sort == 0x03 {
-						return c.resolveTypeDepth(ie.SortIdx, depth+1)
+		if len(c.ComponentInstanceSpace) == 0 && uint64(al.InstanceIdx) < uint64(len(c.Instances)) {
+			// Hand-built Components can omit the explicit index space.
+			if typeIndex, ok := inlineTypeExport(c.Instances[al.InstanceIdx], al.Name); ok {
+				return c.resolveTypeDepth(typeIndex, depth+1)
+			}
+		}
+		for instanceIndex, hops := al.InstanceIdx, depth; hops <= maxTypeAliasDepth; hops++ {
+			if uint64(instanceIndex) >= uint64(len(c.ComponentInstanceSpace)) {
+				break
+			}
+			source := c.ComponentInstanceSpace[instanceIndex]
+			switch source.Kind {
+			case ComponentInstanceFromExport:
+				if uint64(source.Export) < uint64(len(c.Exports)) {
+					instanceIndex = c.Exports[source.Export].ExternIndex
+					continue
+				}
+			case ComponentInstanceFromDefinition:
+				if uint64(source.Instance) >= uint64(len(c.Instances)) {
+					break
+				}
+				instance := c.Instances[source.Instance]
+				if typeIndex, ok := inlineTypeExport(instance, al.Name); ok {
+					return c.resolveTypeDepth(typeIndex, hops+1)
+				}
+				if instance.Kind == 0x00 {
+					if child, local := localNestedComponent(c, instance.ComponentIdx); local {
+						for _, export := range child.Exports {
+							if export.Name == al.Name && export.ExternType == 0x03 {
+								return child.resolveTypeDepth(export.ExternIndex, hops+1)
+							}
+						}
+					}
+				}
+			case ComponentInstanceFromImport:
+				if uint64(source.Import) >= uint64(len(c.Imports)) {
+					break
+				}
+				im := c.Imports[source.Import]
+				td, err := c.resolveTypeDepth(im.ExternIndex, hops+1)
+				if err != nil {
+					return nil, err
+				}
+				if instance, ok := td.(InstanceDesc); ok {
+					if typeIndex, ok := instance.TypeExports[al.Name]; ok && uint64(typeIndex) < uint64(len(instance.Types)) {
+						return c.resolveInstanceType(instance, typeIndex, hops+1)
 					}
 				}
 			}
+			break
 		}
-		return nil, fmt.Errorf("type index %d: alias exports %q from instance %d, which this decoder cannot resolve structurally (an imported instance, or a locally-instantiated instance whose nested type declarations are not decoded)", idx, al.Name, al.InstanceIdx)
+		return nil, fmt.Errorf("type index %d: cannot resolve structurally the type export %q from instance %d", idx, al.Name, al.InstanceIdx)
 
 	case 0x02: // outer
 		if al.OuterCount == 0 {
@@ -233,7 +255,14 @@ func (c *Component) resolveAlias(al AliasDef, idx uint32, depth int) (TypeDesc, 
 			// into this same component's TypeSpace.
 			return c.resolveTypeDepth(al.OuterIndex, depth+1)
 		}
-		return nil, fmt.Errorf("type index %d: outer alias (count=%d) targets an enclosing component's type index space, which this decoder does not decode (nested/enclosing components are not decoded by this milestone)", idx, al.OuterCount)
+		outer := c.outerScope
+		for count := uint32(1); count < al.OuterCount && outer != nil; count++ {
+			outer = outer.parent
+		}
+		if outer == nil || al.OuterIndex >= outer.typeCount {
+			return nil, fmt.Errorf("type index %d: outer alias (count=%d) enclosing component target is unavailable", idx, al.OuterCount)
+		}
+		return outer.component.resolveCapturedType(al.OuterIndex, depth+1, 1, make(map[uint32]TypeDesc))
 
 	default:
 		// TargetKind 0x01 (core export) cannot legally carry a type-sort
@@ -242,4 +271,43 @@ func (c *Component) resolveAlias(al AliasDef, idx uint32, depth int) (TypeDesc, 
 		// combination, so fail loud here rather than mis-index.
 		return nil, fmt.Errorf("type index %d: alias target kind %#x cannot resolve to a type", idx, al.TargetKind)
 	}
+}
+
+// resolveCapturedType preserves the enclosing component's lexical scope for
+// type references inside an outer alias. Decode disallows capturing resource
+// identities. Cache repeated references within the captured declaration.
+func (c *Component) resolveCapturedType(index uint32, aliasDepth, valueDepth int, cache map[uint32]TypeDesc) (TypeDesc, error) {
+	if valueDepth > maxComponentTypeDepth {
+		return nil, fmt.Errorf("type nesting is too deep (maximum %d)", maxComponentTypeDepth)
+	}
+	if resolved, ok := cache[index]; ok {
+		return resolved, nil
+	}
+	desc, err := c.resolveTypeDepth(index, aliasDepth)
+	if err != nil {
+		return nil, err
+	}
+	if instance, ok := desc.(InstanceDesc); ok && instance.outerComponent == nil {
+		instance.outerComponent = c
+		desc = instance
+	}
+	resolved, err := rebaseTypeReferences(desc, func(child uint32) (TypeDesc, error) {
+		return c.resolveCapturedType(child, 0, valueDepth+1, cache)
+	})
+	if err != nil {
+		return nil, err
+	}
+	cache[index] = resolved
+	return resolved, nil
+}
+
+func inlineTypeExport(instance Instance, name string) (uint32, bool) {
+	if instance.Kind == 0x01 {
+		for _, exp := range instance.Exports {
+			if exp.Name == name && exp.Sort == 0x03 {
+				return exp.SortIdx, true
+			}
+		}
+	}
+	return 0, false
 }

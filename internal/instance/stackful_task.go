@@ -75,7 +75,8 @@ type stackfulTask struct {
 	park        stackfulParkKind
 	parkReady   func() bool // sparkBlock only: the blocking site's predicate
 	cancellable bool        // is the current park a cancellable suspension?
-	cancelWake  bool        // requestCancellation resumed us with Cancelled.TRUE
+	yielding    bool
+	cancelWake  bool // requestCancellation resumed us with Cancelled.TRUE
 
 	onStart func() ([]abi.Value, error) // lazy caller-arg lift (delegated calls); nil => args
 	args    []abi.Value
@@ -85,6 +86,32 @@ type stackfulTask struct {
 	// lowering code, not a guest trap), re-panicked on the driver.
 	panicVal any
 	finish   func(err error) // notifies whoever started us (host entry or async lower)
+}
+
+func (st *stackfulTask) voluntarilyYielded() bool {
+	return st.yielding && !st.cancelWake && (!st.cancellable || !st.t.cancelDeliverable())
+}
+
+func (st *stackfulTask) ownerTask() *task { return st.t }
+
+func (st *stackfulTask) suspendedState() bool {
+	return st.park == sparkBlock && st.parkReady == nil
+}
+
+func (st *stackfulTask) promoteReady() bool {
+	if st.park != sparkBlock || st.parkReady == nil || !st.parkReady() {
+		return false
+	}
+	st.in.sched.unpark(st)
+	st.parkReady = nil
+	return true
+}
+
+func (st *stackfulTask) resumeLater() {
+	if !st.suspendedState() {
+		panic(fmt.Errorf("component/instance: thread is not suspended"))
+	}
+	st.parkReady = func() bool { return true }
 }
 
 // startTask mirrors guestTask.start (guest_task.go ~90): attempt entry; park
@@ -104,6 +131,7 @@ func (st *stackfulTask) startTask() error {
 func (st *stackfulTask) firstRun() error {
 	st.resumeCh, st.yieldCh = make(chan resumeMode), make(chan struct{})
 	st.spawned = true
+	st.in.sched.beginLiveGoroutine()
 	go st.main()
 	return st.handoff(resumeNormal)
 }
@@ -116,6 +144,7 @@ func (st *stackfulTask) main() {
 			st.panicVal = r // driver re-panics; never swallow a real bug
 		}
 		st.done = true
+		st.in.sched.endLiveGoroutine()
 		st.yieldCh <- struct{}{} // final handoff; driver observes done
 	}()
 	if mode == resumeAbort {
@@ -143,8 +172,8 @@ func (st *stackfulTask) run() error {
 		}
 	}
 
-	mem, memAvailable := memoryBytesOf(be.mod)
-	realloc := cachedReallocOf(st.ctx, be)
+	mem, memAvailable := be.memoryBytes()
+	realloc := in.cachedReallocOf(st.ctx, be)
 
 	coreArgsPtr := coreValueSlicePool.Get().(*[]abi.CoreValue)
 	*coreArgsPtr = (*coreArgsPtr)[:0]
@@ -159,7 +188,7 @@ func (st *stackfulTask) run() error {
 	if len(coreArgs) != len(be.coreParamsWant) {
 		putCoreValueSlice(coreArgsPtr)
 		in.leaveRun()
-		return st.fail(fmt.Errorf("component/instance: export %q: parameter list flattens to %d core value(s) but the core signature expects %d; whole-parameter-list spilling to memory is not supported by this milestone", st.exportName, len(coreArgs), len(be.coreParamsWant)))
+		return st.fail(fmt.Errorf("component/instance: export %q: lowering the parameters produced %d core value(s), but the canonical signature requires %d", st.exportName, len(coreArgs), len(be.coreParamsWant)))
 	}
 
 	numResults := be.coreResultCount
@@ -174,7 +203,8 @@ func (st *stackfulTask) run() error {
 	}
 	putCoreValueSlice(coreArgsPtr)
 
-	if err := be.coreFn.CallWithStack(st.ctx, stack); err != nil {
+	callCtx := in.sched.parkedReentryContext(st.ctx, be.coreFn)
+	if err := callCoreWithStack(callCtx, be.coreFn, stack); err != nil {
 		putUint64Slice(stackPtr)
 		in.leaveRun()
 		in.poisoned.Store(true) // guest code actually ran and trapped -- see fail's doc
@@ -182,12 +212,11 @@ func (st *stackfulTask) run() error {
 	}
 
 	if st.asyncOpts {
-		// async-no-callback: core returns nothing; exit_implicit_thread's
-		// trap_if(state != RESOLVED) (~522), same text as guestTask's
-		// finishExit.
+		// The implicit thread returns no core values. A surviving explicit
+		// thread can still supply the task's component result.
 		putUint64Slice(stackPtr)
 		in.leaveRun()
-		if t.state != taskResolved {
+		if t.state != taskResolved && t.liveThreads == 0 {
 			return st.fail(fmt.Errorf("component/instance: export %q: stackful async export returned before task.return resolved the task", st.exportName))
 		}
 		st.finishOK()
@@ -200,7 +229,7 @@ func (st *stackfulTask) run() error {
 	// ran, replacing the backing array (and possibly pooling the old one), so
 	// the pre-call slice can no longer be trusted for lifting. Same reasoning
 	// as invoke's re-fetch in instance.go.
-	mem, memAvailable = memoryBytesOf(be.mod)
+	mem, memAvailable = be.memoryBytes()
 	results, err := in.liftResult(be, rawResults, mem, memAvailable, st.exportName)
 	if err != nil {
 		putUint64Slice(stackPtr)
@@ -216,13 +245,8 @@ func (st *stackfulTask) run() error {
 		in.leaveRun()
 		return st.fail(fmt.Errorf("component/instance: export %q: %w", st.exportName, err))
 	}
-	if be.postReturnFuncName != "" {
-		if be.postReturnFn == nil {
-			putUint64Slice(stackPtr)
-			in.leaveRun()
-			return st.fail(fmt.Errorf("component/instance: export %q: post-return core func %q not found", st.exportName, be.postReturnFuncName))
-		}
-		if err := be.postReturnFn.CallWithStack(st.ctx, rawResults); err != nil {
+	if be.postReturnFn != nil {
+		if err := in.callPostReturn(st.ctx, be.postReturnFn, rawResults); err != nil {
 			putUint64Slice(stackPtr)
 			in.leaveRun()
 			in.poisoned.Store(true) // guest code actually ran and trapped -- see fail's doc
@@ -256,11 +280,12 @@ func (st *stackfulTask) finishOK() {
 // cancel wake). It is Thread.suspend/wait_until (~396-409) with the lock
 // handoff replaced by the baton channels. MUST be called with the baton held
 // (i.e. from a builtin invoked by this task's guest code, ON the goroutine).
-func (st *stackfulTask) block(ready func() bool, cancellable bool) (cancelled bool) {
+func (st *stackfulTask) block(condition blockCondition, cancellable bool) (cancelled bool) {
 	if st.t.deliverPendingCancel(cancellable) { // wait_until's prologue (~404)
 		return true
 	}
-	st.park, st.parkReady, st.cancellable = sparkBlock, ready, cancellable
+	st.park, st.parkReady, st.cancellable = sparkBlock, condition.ready, cancellable
+	st.yielding = condition.yield
 	st.in.suspendRun()       // activeTask=nil, mayEnter=true; exclusive KEPT
 	st.in.sched.park(st)     // safe: we hold the baton
 	st.yieldCh <- struct{}{} // baton -> driver
@@ -269,6 +294,7 @@ func (st *stackfulTask) block(ready func() bool, cancellable bool) (cancelled bo
 		panic(errStackfulAbort)
 	}
 	st.park, st.parkReady, st.cancellable = sparkNone, nil, false
+	st.yielding = false
 	st.in.enterRun(st.t) // re-establish running brackets
 	return mode == resumeCancelled
 }
@@ -284,7 +310,7 @@ func (st *stackfulTask) ready() bool {
 	case sparkEntry:
 		return !st.in.hasBackpressure()
 	case sparkBlock:
-		return st.cancelWake || st.t.cancelDeliverable() || st.parkReady()
+		return st.cancelWake || st.t.cancelDeliverable() || st.parkReady != nil && st.parkReady()
 	}
 	return false
 }
@@ -313,6 +339,7 @@ func (st *stackfulTask) resumeReady() error {
 
 	case sparkBlock:
 		st.in.sched.unpark(st)
+		st.ctx = schedulerReentryContext(st.ctx, st.in)
 		mode := resumeNormal
 		if st.cancelWake {
 			st.cancelWake, mode = false, resumeCancelled
@@ -417,6 +444,7 @@ func (in *Instance) reapParkedGoroutines() {
 				// terminal marker for both.
 				vth.in.threads.remove(vth.index)
 				vth.t.liveThreads--
+				vth.in.sched.endSpawnedThread()
 				vth.done = true
 				continue
 			}

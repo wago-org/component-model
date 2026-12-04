@@ -45,8 +45,9 @@ const maxFlatAsyncParams = 4
 // and the sole scheduler driver applies it. Outside CallAsync they remain
 // driver-scoped (inside the host callback or a Defer'd scheduler thunk).
 type AsyncCall struct {
-	in *Instance
-	st *subtask
+	in      *Instance
+	st      *subtask
+	pending *PendingCall
 	// inCall is true while the AsyncHostFunc invocation is on the stack. It is
 	// per-AsyncCall, so a truly-external Resolve (from a goroutine the host
 	// spawned) always reads it false: this call's host invocation has returned
@@ -58,8 +59,7 @@ type AsyncCall struct {
 
 const (
 	asyncCallOpen uint32 = iota
-	asyncCallQueued
-	asyncCallApplied
+	asyncCallResolved
 	asyncCallClosed
 )
 
@@ -68,6 +68,18 @@ func (ac *AsyncCall) stateError() error {
 		return errAsyncCallClosed
 	}
 	return fmt.Errorf("component/instance: async import: Resolve called twice")
+}
+
+// CanDefer reports whether Resolve may run from another goroutine after the
+// host import returns. CallAsync drives these deferred completions.
+func (ac *AsyncCall) CanDefer() bool { return ac.pending != nil }
+
+// HostCall provides the instance and scheduler of this async host import.
+func (ac *AsyncCall) HostCall(ctx context.Context) HostCall {
+	if ac.pending != nil {
+		return HostCall{Context: ac.pending.ctx, Instance: ac.in, pending: ac.pending}
+	}
+	return HostCall{Context: ctx, Instance: ac.in}
 }
 
 // Resolve delivers the import's results (reference Subtask.on_resolve, the
@@ -85,11 +97,11 @@ func (ac *AsyncCall) stateError() error {
 //     call time) and installs the SUBTASK pending-event closure, so the
 //     next WAIT driver's predicate check sees it.
 func (ac *AsyncCall) Resolve(results []abi.Value) error {
-	if ac.in.asyncActive.Load() {
+	if ac.pending != nil {
 		results = append([]abi.Value(nil), results...)
-		return ac.in.queueExternalCompletion(asyncCompletion{ac: ac, results: results})
+		return ac.pending.queueExternalCompletion(asyncCompletion{ac: ac, results: results})
 	}
-	if !ac.state.CompareAndSwap(asyncCallOpen, asyncCallApplied) {
+	if !ac.state.CompareAndSwap(asyncCallOpen, asyncCallResolved) {
 		return ac.stateError()
 	}
 	if !ac.inCall.Load() && !ac.in.sched.pumping {
@@ -129,10 +141,10 @@ func (ac *AsyncCall) OnCancel(fn func()) {
 // as Resolve. A driver-side call without cancellationRequested remains a
 // guest trap (the reference asserts a None result implies cancellation).
 func (ac *AsyncCall) ResolveCancelled() error {
-	if ac.in.asyncActive.Load() {
-		return ac.in.queueExternalCompletion(asyncCompletion{ac: ac, cancelled: true})
+	if ac.pending != nil {
+		return ac.pending.queueExternalCompletion(asyncCompletion{ac: ac, cancelled: true})
 	}
-	if !ac.state.CompareAndSwap(asyncCallOpen, asyncCallApplied) {
+	if !ac.state.CompareAndSwap(asyncCallOpen, asyncCallResolved) {
 		return ac.stateError()
 	}
 	if !ac.inCall.Load() && !ac.in.sched.pumping {
@@ -199,9 +211,11 @@ type asyncResolveCfg struct {
 	resultCount     int
 	resultType      binary.TypeDesc
 	resultUsesMem   bool
+	nested          bool
 	resolve         abi.Resolver
 	resources       *handleTable
 	reallocOverride api.Function
+	encoding        abi.StringEncoding
 }
 
 // applyResolve replaces the per-call closure formerly assigned in
@@ -229,7 +243,7 @@ func (st *subtask) applyResolve(vals []abi.Value) error {
 	if cfg.resultUsesMem && !memAvailable {
 		return fmt.Errorf("async import %q %q: result requires linear memory (string/list), but the calling module has none", cfg.iface, cfg.funcName)
 	}
-	resultVal, herr := allocHandleResult(cfg.resources, cfg.resultType, vals[0])
+	resultVal, herr := lowerHostValue(cfg.resources, cfg.resultType, vals[0], cfg.resolve, cfg.nested)
 	if herr != nil {
 		return fmt.Errorf("async import %q %q: result: %w", cfg.iface, cfg.funcName, herr)
 	}
@@ -242,11 +256,13 @@ func (st *subtask) applyResolve(vals []abi.Value) error {
 	// re-derivation.
 	var realloc abi.Realloc
 	if cfg.resultUsesMem {
-		realloc = reallocOf(st.resolveCtx, st.memMod)
 		if cfg.reallocOverride != nil {
-			realloc = reallocOfFunc(st.resolveCtx, cfg.reallocOverride)
+			realloc = reallocOfFunc(st.resolveCtx, st.memMod, cfg.reallocOverride)
+		} else {
+			realloc = reallocOf(st.resolveCtx, st.memMod)
 		}
 	}
+	realloc.Encoding = cfg.encoding
 	if serr := abi.Store(mem, st.retPtr, cfg.resultType, resultVal, cfg.resolve, realloc); serr != nil {
 		return fmt.Errorf("async import %q %q: result: store: %w", cfg.iface, cfg.funcName, serr)
 	}
@@ -273,6 +289,16 @@ func WithAsyncImport(iface, name string, fn AsyncHostFunc, params, results []bin
 	}
 }
 
+// WithImportModes registers the two Canonical ABI calling conventions for
+// one async component function. The guest's canon lower selects the handler.
+func WithImportModes(iface, name string, syncFn HostFunc, asyncFn AsyncHostFunc, fd binary.FuncDesc, resolve abi.Resolver) Option {
+	return func(c *config) {
+		c.registerImport(iface, name, &hostImport{
+			fn: syncFn, asyncFn: asyncFn, customFD: &fd, customResolve: resolve,
+		})
+	}
+}
+
 // buildAsyncHostWrapper is buildHostWrapper's async-lower counterpart: it
 // adapts an AsyncHostFunc to the async-lowered core calling convention
 // (reference canon_lower's async arm, testdata/definitions.py ~2279-2295 --
@@ -282,7 +308,8 @@ func WithAsyncImport(iface, name string, fn AsyncHostFunc, params, results []bin
 // (Subtask.State, or STARTED|subtaski<<4); any non-empty result is written
 // through a trailing out-pointer parameter, at RESOLVE time (possibly long
 // after this wrapper call returns), never at call time.
-func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport, resources *handleTable, memOverride api.Module, reallocOverride api.Function) (api.GoModuleFunction, []api.ValueType, []api.ValueType, error) {
+func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport, resources *handleTable, memOverride api.Module, reallocOverride api.Function, encodings ...abi.StringEncoding) (api.GoModuleFunction, []api.ValueType, []api.ValueType, error) {
+	encoding := defaultStringEncoding(encodings)
 	var fd binary.FuncDesc
 	var resolve abi.Resolver
 	if hi.customFD != nil {
@@ -294,6 +321,11 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 	paramPlans, err := buildHostParamPlans(fd, resolve)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("component/instance: async import %q func %q params: %w", iface, funcName, err)
+	}
+	delegatePlans := paramPlans
+	if hi.asyncTarget != nil {
+		delegatePlans = append([]hostParamPlan(nil), paramPlans...)
+		deferOwnedArgs(delegatePlans, resolve)
 	}
 	flatParamWidth := 0
 	for _, pp := range paramPlans {
@@ -319,13 +351,14 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 		paramTupleDesc = binary.TupleDesc{Elements: elems}
 	}
 
-	resultCount, resultType, resultUsesMem, err := buildHostResultPlan(fd, resolve)
+	resultCount, resultType, resultUsesMem, nested, err := buildHostResultPlan(fd, resolve)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("component/instance: async import %q func %q results: %w", iface, funcName, err)
 	}
 	if resultCount > 1 {
 		return nil, nil, nil, fmt.Errorf("component/instance: async import %q func %q declares %d results; multiple async-import results are not supported by this milestone", iface, funcName, resultCount)
 	}
+	moveNestedOwn := hi.asyncTarget != nil && hasNestedOwnedResources(resultType, resolve)
 
 	var coreParamKinds []string
 	if paramsSpill {
@@ -353,11 +386,12 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 	// see asyncResolveCfg's doc and subtask.applyResolve (this file).
 	cfg := &asyncResolveCfg{
 		iface: iface, funcName: funcName,
-		resultCount: resultCount, resultType: resultType, resultUsesMem: resultUsesMem,
-		resolve: resolve, resources: resources, reallocOverride: reallocOverride,
+		resultCount: resultCount, resultType: resultType, resultUsesMem: resultUsesMem, nested: nested,
+		resolve: resolve, resources: resources, reallocOverride: reallocOverride, encoding: encoding,
 	}
 
 	fn := api.GoModuleFunc(func(ctx context.Context, mod api.Module, stack []uint64) {
+		requireMayLeave(in, "canon lower")
 		if hi.lineage {
 			panic(fmt.Errorf("component/instance: async lower %q %q: wasm trap: cannot enter component instance", iface, funcName))
 		}
@@ -367,6 +401,12 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 		}
 
 		st := newSubtask()
+		published := false
+		defer func() {
+			if !published && len(st.lenders) != 0 {
+				st.deliverResolve()
+			}
+		}()
 
 		// Per-call wiring for st.applyResolve (the method, waitable.go/this
 		// file): cfg is the bind-time half (built once above); retPtr/memMod
@@ -380,7 +420,36 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 			st.retPtr = api.DecodeU32(stack[outPtrIdx])
 		}
 
-		if tgt := hi.asyncTarget; tgt != nil {
+		// A re-exported Go import can resolve the caller's subtask directly.
+		// The caller owns the ABI buffers and lends, while the callback keeps
+		// the exporting instance's host state and access to the shared scheduler.
+		hostFn, hostOwner := hi.asyncFn, in
+		byteLists := hi.byteListArguments
+		tgt := hi.asyncTarget
+		if tgt != nil && tgt.sub != nil && tgt.be != nil && tgt.be.host != nil && tgt.be.host.async {
+			hostFn, hostOwner = tgt.be.host.imported.asyncFn, tgt.sub
+			byteLists = tgt.be.host.imported.byteListArguments
+			if tgt.be.home != nil {
+				hostOwner = tgt.be.home
+			}
+			if hostOwner.poisoned.Load() || !hostOwner.mayEnter || !hostOwner.mayLeave {
+				panic(fmt.Errorf("component/instance: export %q: cannot enter component instance", tgt.exportName))
+			}
+			tgt = nil
+		}
+		if tgt != nil {
+			provider := tgt.sub
+			if tgt.be.home != nil {
+				provider = tgt.be.home
+			}
+			// ctx belongs to this one core-import callback. The callee can park
+			// and resume after the callback returns, so give it the caller task's
+			// invocation lifetime while preserving ctx's live re-entry capability
+			// for the eager first segment. Once the callback ends, WithCaller no
+			// longer exposes that capability and later segments enter normally.
+			ctx = resumableTaskContext(ctx, in.activeTask)
+			st.resolveCtx = ctx
+
 			// Guest<->guest callee arm (Phase 3, docs/component-model-
 			// async-phase3-design.md §3.2): the reference canon_lower
 			// callee protocol (~2246-2271), transliterated. Args are
@@ -400,19 +469,27 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 				flat = append([]uint64(nil), stack[:flatParamWidth]...)
 			}
 
-			onStart := func(calleeTask *task) ([]abi.Value, error) {
-				var args []abi.Value
-				var aerr error
+			onStart := func(calleeTask *task) (args []abi.Value, aerr error) {
+				// Backpressure can delay lifting until after the wrapper returns.
+				defer func() {
+					if aerr != nil {
+						st.deliverResolve()
+					}
+				}()
 				if paramsSpill {
-					args, aerr = liftAsyncHostArgsSpilled(in, paramPlans, paramTupleDesc, resolve, argPtr, memMod, resources, st)
+					args, aerr = liftAsyncHostArgsSpilled(in, delegatePlans, paramTupleDesc, resolve, argPtr, memMod, resources, st, encoding, false)
 				} else {
-					args, aerr = liftAsyncHostArgsPlanned(in, paramPlans, resolve, flat, memMod, resources, st)
+					args, aerr = liftAsyncHostArgsPlanned(in, delegatePlans, resolve, flat, memMod, resources, st, encoding, false)
 				}
 				if aerr != nil {
 					return nil, fmt.Errorf("async lower %q %q: %w", iface, funcName, aerr)
 				}
+				args, aerr = mapArgsToProvider(calleeTask.inst, tgt.be.paramTypes, tgt.be.resolve, args, calleeTask)
+				if aerr != nil {
+					return nil, fmt.Errorf("async lower %q %q: %w", iface, funcName, aerr)
+				}
 				st.state = subtaskStarted // on_start complete (STARTING -> STARTED, ~2250)
-				return mapArgsToProvider(tgt, args, calleeTask)
+				return args, nil
 			}
 
 			onResolve := func(vals []abi.Value, cancelled bool) error {
@@ -425,9 +502,15 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 						st.resolve(subtaskCancelledBeforeReturned, nil)
 					}
 				} else {
-					mapped, merr := mapResultsFromProvider(tgt, vals)
+					mapped, merr := mapResultsFromProvider(provider, tgt.be, vals)
 					if merr != nil {
 						return fmt.Errorf("async lower %q %q: %w", iface, funcName, merr)
+					}
+					if moveNestedOwn && len(mapped) == 1 {
+						mapped[0], merr = moveNestedOwnedResult(tgt, resources, mapped[0])
+						if merr != nil {
+							return fmt.Errorf("async lower %q %q result: %w", iface, funcName, merr)
+						}
 					}
 					if aerr := st.applyResolve(mapped); aerr != nil {
 						return aerr
@@ -439,7 +522,7 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 				return nil
 			}
 
-			calleeTask, operr := tgt.sub.startAsyncExportTask(ctx, tgt.be, tgt.exportName, onStart, onResolve)
+			calleeTask, operr := provider.startAsyncExportTask(ctx, tgt.be, tgt.exportName, onStart, onResolve)
 			if operr != nil {
 				panic(fmt.Errorf("component/instance: async lower %q %q: %w", iface, funcName, operr))
 			}
@@ -455,7 +538,7 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 			// an ALREADY-ready waitable-set.wait (big-interleaving-test's
 			// $Testee.await, reached via this guest<->guest async-lower from
 			// $Driver.run's sync lift) would otherwise sit forever and return a
-			// spurious STARTED instead of RETURNED. Drain to quiescence here for
+			// spurious STARTED instead of RETURNED. Drain event-driven work here for
 			// exactly that driverless-caller case; a real-task caller is left
 			// bit-identical (its driver is above), so no currently-green
 			// guest<->guest suite's scheduling order changes.
@@ -471,8 +554,12 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 				stack[0] = uint64(uint32(st.state)) // RETURNED (CANCELLED_* impossible: nothing could cancel before a handle exists)
 				return
 			}
-			subtaski := resources.addEntry(st)
+			subtaski, err := resources.addEntry(st)
+			if err != nil {
+				panic(err)
+			}
 			st.setSubtaski(subtaski)
+			published = true
 			stack[0] = uint64(uint32(st.state)) | uint64(subtaski)<<4 // STARTING or STARTED
 			return
 		}
@@ -481,9 +568,9 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 		var args []abi.Value
 		var aerr error
 		if paramsSpill {
-			args, aerr = liftAsyncHostArgsSpilled(in, paramPlans, paramTupleDesc, resolve, api.DecodeU32(stack[0]), memMod, resources, st)
+			args, aerr = liftAsyncHostArgsSpilled(in, paramPlans, paramTupleDesc, resolve, api.DecodeU32(stack[0]), memMod, resources, st, encoding, byteLists)
 		} else {
-			args, aerr = liftAsyncHostArgsPlanned(in, paramPlans, resolve, stack, memMod, resources, st)
+			args, aerr = liftAsyncHostArgsPlanned(in, paramPlans, resolve, stack, memMod, resources, st, encoding, byteLists)
 		}
 		if aerr != nil {
 			panic(fmt.Errorf("component/instance: async import %q %q: %w", iface, funcName, aerr))
@@ -491,9 +578,13 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 		st.state = subtaskStarted // on_start complete (args lifted)
 
 		ac := &st.ac
-		ac.in, ac.st = in, st
-		if in.asyncActive.Load() {
-			in.registerAsyncCall(ac)
+		ac.in, ac.st = hostOwner, st
+		hostCtx := ctx
+		pending := in.sched.pending.Load()
+		if pending != nil {
+			// A native core call gets its own short-lived invocation
+			// context. An async host operation can outlive that call.
+			hostCtx = pending.registerAsyncCall(ac)
 		}
 		// Bracket the actual Go call -- see buildHostWrapper's identical
 		// comment (host_import.go): this is what lets a Write/Read/Set/Get
@@ -503,15 +594,15 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 		func() {
 			ac.inCall.Store(true)
 			defer ac.inCall.Store(false)
-			in.inHostCall++
-			defer func() { in.inHostCall-- }()
-			ferr = hi.asyncFn(ctx, args, ac)
+			hostOwner.inHostCall++
+			defer func() { hostOwner.inHostCall-- }()
+			ferr = hostFn(hostCtx, args, ac)
 		}()
 		if ferr != nil {
 			panic(fmt.Errorf("component/instance: async import %q %q: %w", iface, funcName, ferr))
 		}
-		if in.asyncActive.Load() {
-			if _, err := in.drainMailbox(); err != nil {
+		if pending != nil {
+			if _, err := pending.in.drainMailbox(ctx); err != nil {
 				panic(fmt.Errorf("component/instance: async import %q %q: resolve: %w", iface, funcName, err))
 			}
 		}
@@ -523,33 +614,15 @@ func buildAsyncHostWrapper(in *Instance, iface, funcName string, hi *hostImport,
 			stack[0] = uint64(subtaskReturned)
 			return
 		}
-		subtaski := resources.addEntry(st)
+		subtaski, err := resources.addEntry(st)
+		if err != nil {
+			panic(err)
+		}
 		st.setSubtaski(subtaski)
+		published = true
 		stack[0] = uint64(uint32(st.state)) | uint64(subtaski)<<4
 	})
-	return fn, apiParams, apiResults, nil
-}
-
-// mapArgsToProvider is repToProviderHandle applied across a whole (already-
-// lifted, importer-side) arg list, for the guest<->guest callee arm's
-// on_start (Phase 3, docs/component-model-async-phase3-design.md §3.2) --
-// composition.go's delegatingHostImport does the identical mapping for the
-// sync arm. calleeTask is B's real task (it already exists by the time
-// on_start runs, unlike the sync delegate's throwaway scope-only task),
-// so a cross-instance borrow<T> arg is minted call-scoped against it.
-func mapArgsToProvider(tgt *guestAsyncTarget, args []abi.Value, calleeTask *task) ([]abi.Value, error) {
-	paramDescs := tgt.be.paramTypes
-	out := make([]abi.Value, len(args))
-	for i, a := range args {
-		if i < len(paramDescs) {
-			var err error
-			if a, err = repToProviderHandle(tgt.sub, paramDescs[i], a, calleeTask); err != nil {
-				return nil, err
-			}
-		}
-		out[i] = a
-	}
-	return out, nil
+	return bindHostWrapperMemory(fn, hi, memOverride, paramsSpill || outPtrIdx >= 0, paramPlans), apiParams, apiResults, nil
 }
 
 // mapResultsFromProvider is providerHandleToRep applied across a whole
@@ -558,13 +631,13 @@ func mapArgsToProvider(tgt *guestAsyncTarget, args []abi.Value, calleeTask *task
 // feeds st.applyResolve exactly as a Go AsyncHostFunc's Resolve results do
 // (a bare rep for an own/borrow result), so the two arms share the same
 // lowering-into-memory code.
-func mapResultsFromProvider(tgt *guestAsyncTarget, vals []abi.Value) ([]abi.Value, error) {
-	resDescs := resultDescs(tgt.be)
+func mapResultsFromProvider(sub *Instance, be *boundExport, vals []abi.Value) ([]abi.Value, error) {
+	resDescs := resultDescs(be)
 	out := make([]abi.Value, len(vals))
 	for i, v := range vals {
 		if i < len(resDescs) {
 			var err error
-			if v, err = providerHandleToRep(tgt.sub, resDescs[i], v); err != nil {
+			if v, err = providerResultToImport(sub, be, resDescs[i], v); err != nil {
 				return nil, err
 			}
 		}
@@ -584,12 +657,12 @@ func mapResultsFromProvider(tgt *guestAsyncTarget, vals []abi.Value) ([]abi.Valu
 // Per-param post-processing (borrow lending, resolveHandleArg) is identical
 // to liftAsyncHostArgsPlanned's, just sourced from the loaded tuple's
 // elements instead of per-plan LiftFlat calls.
-func liftAsyncHostArgsSpilled(in *Instance, plans []hostParamPlan, tupleDesc binary.TupleDesc, resolve abi.Resolver, ptr uint32, mod api.Module, resources *handleTable, st *subtask) ([]abi.Value, error) {
+func liftAsyncHostArgsSpilled(in *Instance, plans []hostParamPlan, tupleDesc binary.TupleDesc, resolve abi.Resolver, ptr uint32, mod api.Module, resources *handleTable, st *subtask, encoding abi.StringEncoding, byteLists bool) ([]abi.Value, error) {
 	mem, memAvailable := memoryBytesOf(mod)
 	if !memAvailable {
 		return nil, fmt.Errorf("parameter list spills to memory (flattens beyond the async flat limit), but the calling module has no memory")
 	}
-	tupleVal, err := abi.Load(mem, ptr, tupleDesc, resolve)
+	tupleVal, err := encoding.LoadArgumentTuple(mem, ptr, tupleDesc, resolve, byteLists)
 	if err != nil {
 		return nil, fmt.Errorf("spilled parameter list: %w", err)
 	}
@@ -598,17 +671,15 @@ func liftAsyncHostArgsSpilled(in *Instance, plans []hostParamPlan, tupleDesc bin
 		return nil, fmt.Errorf("spilled parameter list: expected %d value(s), got %T", len(plans), tupleVal)
 	}
 	args := make([]abi.Value, len(plans))
+	lend := func(tag, handle uint32) {
+		if entry, err := resources.entryForLend(tag, handle); err == nil {
+			st.addLender(entry)
+		}
+	}
 	for i := range plans {
 		pp := &plans[i]
 		v := raw[i]
-		if pp.isBorrow {
-			if h, ok := v.(uint32); ok {
-				if entry, eerr := resources.entryForLend(pp.borrowRT, h); eerr == nil {
-					st.addLender(entry)
-				}
-			}
-		}
-		v, err = resolveHandleArg(in, resources, nil, pp.pt, v)
+		v, err = pp.liftHandles(in, resources, resolve, v, lend)
 		if err != nil {
 			return nil, fmt.Errorf("param %d: %w", i, err)
 		}
@@ -625,23 +696,25 @@ func liftAsyncHostArgsSpilled(in *Instance, plans []hostParamPlan, tupleDesc bin
 // stay lent until the subtask's SUBTASK event is delivered, which can be
 // long after this call returns (see subtask.deliverResolve, called from the
 // pending-event closure AsyncCall.Resolve installs).
-func liftAsyncHostArgsPlanned(in *Instance, plans []hostParamPlan, resolve abi.Resolver, stack []uint64, mod api.Module, resources *handleTable, st *subtask) ([]abi.Value, error) {
+func liftAsyncHostArgsPlanned(in *Instance, plans []hostParamPlan, resolve abi.Resolver, stack []uint64, mod api.Module, resources *handleTable, st *subtask, encoding abi.StringEncoding, byteLists bool) ([]abi.Value, error) {
 	mem, memAvailable := memoryBytesOf(mod)
 	args := make([]abi.Value, len(plans))
+	lend := func(tag, handle uint32) {
+		if entry, err := resources.entryForLend(tag, handle); err == nil {
+			st.addLender(entry)
+		}
+	}
 	pos := 0
 	for i := range plans {
 		pp := &plans[i]
 		if pp.usesMem && !memAvailable {
 			return nil, fmt.Errorf("param %d requires linear memory (string/list), but the calling module has none", i)
 		}
-		cvs := make([]abi.CoreValue, len(pp.flat))
-		for k := range pp.flat {
-			if pos+k >= len(stack) {
-				return nil, fmt.Errorf("param %d: core stack underflow (need %d values, have %d)", i, pos+len(pp.flat), len(stack))
-			}
-			cvs[k] = abi.CoreValue{Kind: pp.flat[k], Bits: stack[pos+k]}
+		end := pos + len(pp.flat)
+		if end > len(stack) {
+			return nil, fmt.Errorf("param %d: core stack underflow (need %d values, have %d)", i, end, len(stack))
 		}
-		v, err := abi.LiftFlat(cvs, pp.pt, resolve, mem)
+		v, err := pp.liftFlat(encoding, stack[pos:end], resolve, mem, byteLists)
 		if err != nil {
 			return nil, fmt.Errorf("param %d: lift: %w", i, err)
 		}
@@ -650,19 +723,12 @@ func liftAsyncHostArgsPlanned(in *Instance, plans []hostParamPlan, resolve abi.R
 		// entry is resolved once via entryForLend (no lendCount change) and
 		// handed to addLender, which increments and records it for
 		// deliverResolve to release later.
-		if pp.isBorrow {
-			if h, ok := v.(uint32); ok {
-				if entry, eerr := resources.entryForLend(pp.borrowRT, h); eerr == nil {
-					st.addLender(entry)
-				}
-			}
-		}
-		v, err = resolveHandleArg(in, resources, nil, pp.pt, v)
+		v, err = pp.liftHandles(in, resources, resolve, v, lend)
 		if err != nil {
 			return nil, fmt.Errorf("param %d: %w", i, err)
 		}
 		args[i] = v
-		pos += len(pp.flat)
+		pos = end
 	}
 	return args, nil
 }

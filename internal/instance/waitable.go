@@ -73,6 +73,12 @@ type waitable struct {
 	// waiting for this waitable to resolve (wait_for_pending_event, ~776).
 	// waitableJoinHostFunc's trap_if(has_sync_waiter) reads it directly.
 	syncWaiter bool
+
+	// syncParked identifies the exact native continuation behind a synchronous
+	// waiter. A complementary stream/future copy can hand the baton directly
+	// to this task instead of running an unrelated ready task from the shared
+	// scheduler. nil for frame-held waits that drive the scheduler themselves.
+	syncParked parkedTask
 }
 
 // waitableEntry is a table entry that embeds a waitable (subtask now;
@@ -95,6 +101,21 @@ func (w *waitable) setPendingSubtaskEvent(st *subtask, si uint32) {
 
 // hasPendingEvent mirrors Waitable.has_pending_event.
 func (w *waitable) hasPendingEvent() bool { return w.pendingEvent != nil || w.pendingSub != nil }
+
+// resumeSync resumes the exact parked continuation recorded for a synchronous
+// waiter. Callers use it after installing the final event that made the wait
+// ready (for example, a peer stream-end drop).
+func (w *waitable) resumeSync() error {
+	if w == nil || !w.hasPendingEvent() || w.syncParked == nil {
+		return nil
+	}
+	owner := w.syncParked.ownerTask()
+	if owner == nil || owner.inst == nil {
+		return nil
+	}
+	_, err := owner.inst.sched.resumeSpecific(w.syncParked)
+	return err
+}
 
 // getPendingEvent mirrors Waitable.get_pending_event: take and clear the
 // deferred event, evaluating it now. The closure-free subtask fast path

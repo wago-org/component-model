@@ -11,6 +11,7 @@
           "wasm": "generated/adapter__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -20,6 +21,7 @@
           "wasm": "generated/adapter__0001__L16.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -29,6 +31,9 @@
           "wasm": "generated/adapter__0002__L31.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "c": "generated/adapter__0001__L16.wasm"
+          },
           "actions": []
         },
         {
@@ -38,6 +43,9 @@
           "wasm": "generated/adapter__0003__L77.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "c": "generated/adapter__0002__L31.wasm"
+          },
           "actions": []
         },
         {
@@ -47,6 +55,9 @@
           "wasm": "generated/adapter__0004__L90.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "c": "generated/adapter__0003__L77.wasm"
+          },
           "actions": []
         },
         {
@@ -56,6 +67,9 @@
           "wasm": "generated/adapter__0005__L97.wasm",
           "message": "cannot enter component instance",
           "generation_error": null,
+          "registrations": {
+            "c": "generated/adapter__0003__L77.wasm"
+          },
           "actions": []
         },
         {
@@ -65,6 +79,9 @@
           "wasm": "generated/adapter__0006__L118.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "c": "generated/adapter__0003__L77.wasm"
+          },
           "actions": [
             {
               "line": 137,
@@ -94,6 +111,7 @@
           "wasm": "generated/aliasing__0000__L1.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -103,6 +121,7 @@
           "wasm": "generated/aliasing__0001__L19.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         }
       ]
@@ -117,6 +136,7 @@
           "wasm": "generated/async__async-builtins__0000__L5.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -126,6 +146,7 @@
           "wasm": "generated/async__async-builtins__0001__L15.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -135,6 +156,7 @@
           "wasm": "generated/async__async-builtins__0002__L25.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -144,6 +166,7 @@
           "wasm": "generated/async__async-builtins__0003__L35.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         }
       ]
@@ -158,6 +181,7 @@
           "wasm": "generated/async__backpressure-deadlock__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 107,
@@ -182,6 +206,7 @@
           "wasm": "generated/async__backpressure-overflow__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -191,6 +216,9 @@
           "wasm": "generated/async__backpressure-overflow__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__backpressure-overflow__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 33,
@@ -219,6 +247,9 @@
           "wasm": "generated/async__backpressure-overflow__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__backpressure-overflow__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 36,
@@ -247,6 +278,9 @@
           "wasm": "generated/async__backpressure-overflow__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__backpressure-overflow__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 39,
@@ -275,6 +309,9 @@
           "wasm": "generated/async__backpressure-overflow__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__backpressure-overflow__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 42,
@@ -326,6 +363,7 @@
           "wasm": "generated/async__callback-yield-then-exit__0000__L7.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 50,
@@ -359,6 +397,7 @@
           "wasm": "generated/async__cancel-host__0000__L7.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 80,
@@ -378,6 +417,7 @@
           "wasm": "generated/async__cancel-host__0002__L85.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 167,
@@ -397,6 +437,7 @@
           "wasm": "generated/async__cancel-host__0004__L172.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 256,
@@ -416,6 +457,7 @@
           "wasm": "generated/async__cancel-host__0006__L264.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 385,
@@ -435,6 +477,7 @@
           "wasm": "generated/async__cancel-host__0008__L389.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 476,
@@ -459,6 +502,7 @@
           "wasm": "generated/async__cancel-sibling-subtask__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -468,6 +512,9 @@
           "wasm": "generated/async__cancel-sibling-subtask__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__cancel-sibling-subtask__0000__L4.wasm"
+          },
           "actions": [
             {
               "line": 146,
@@ -496,6 +543,9 @@
           "wasm": "generated/async__cancel-sibling-subtask__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__cancel-sibling-subtask__0000__L4.wasm"
+          },
           "actions": [
             {
               "line": 150,
@@ -529,6 +579,7 @@
           "wasm": "generated/async__cancel-starting-subtask-does-not-leak__0000__L9.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 103,
@@ -553,6 +604,7 @@
           "wasm": "generated/async__cancel-sync-and-waitable__0000__L18.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 68,
@@ -572,6 +624,7 @@
           "wasm": "generated/async__cancel-sync-and-waitable__0002__L71.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 121,
@@ -591,6 +644,7 @@
           "wasm": "generated/async__cancel-sync-and-waitable__0004__L124.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 174,
@@ -610,6 +664,7 @@
           "wasm": "generated/async__cancel-sync-and-waitable__0006__L177.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 227,
@@ -629,6 +684,7 @@
           "wasm": "generated/async__cancel-sync-and-waitable__0008__L230.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 301,
@@ -653,6 +709,7 @@
           "wasm": "generated/async__drop-deadlock__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 24,
@@ -686,6 +743,7 @@
           "wasm": "generated/async__drop-host__0000__L5.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 56,
@@ -710,6 +768,7 @@
           "wasm": "generated/async__drop-waitable-set-stackful__0000__L13.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 105,
@@ -734,6 +793,7 @@
           "wasm": "generated/async__error-context__0000__L5.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -743,6 +803,7 @@
           "wasm": "generated/async__error-context__0001__L16.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -752,6 +813,7 @@
           "wasm": "generated/async__error-context__0002__L30.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -761,6 +823,7 @@
           "wasm": "generated/async__error-context__0003__L39.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -770,6 +833,9 @@
           "wasm": "generated/async__error-context__0003__L39.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__error-context__0003__L39.wasm"
+          },
           "actions": [
             {
               "line": 85,
@@ -813,6 +879,7 @@
           "wasm": "generated/async__exceptions__0000__L21.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -822,6 +889,9 @@
           "wasm": "generated/async__exceptions__0000__L21.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__exceptions__0000__L21.wasm"
+          },
           "actions": [
             {
               "line": 68,
@@ -846,6 +916,9 @@
           "wasm": "generated/async__exceptions__0000__L21.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__exceptions__0000__L21.wasm"
+          },
           "actions": [
             {
               "line": 70,
@@ -870,6 +943,9 @@
           "wasm": "generated/async__exceptions__0005__L73.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__exceptions__0000__L21.wasm"
+          },
           "actions": []
         },
         {
@@ -879,6 +955,9 @@
           "wasm": "generated/async__exceptions__0005__L73.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__exceptions__0005__L73.wasm"
+          },
           "actions": [
             {
               "line": 144,
@@ -903,6 +982,9 @@
           "wasm": "generated/async__exceptions__0005__L73.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__exceptions__0005__L73.wasm"
+          },
           "actions": [
             {
               "line": 146,
@@ -927,6 +1009,9 @@
           "wasm": "generated/async__exceptions__0010__L149.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__exceptions__0005__L73.wasm"
+          },
           "actions": []
         },
         {
@@ -936,6 +1021,9 @@
           "wasm": "generated/async__exceptions__0010__L149.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__exceptions__0010__L149.wasm"
+          },
           "actions": [
             {
               "line": 216,
@@ -960,6 +1048,9 @@
           "wasm": "generated/async__exceptions__0010__L149.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__exceptions__0010__L149.wasm"
+          },
           "actions": [
             {
               "line": 218,
@@ -989,6 +1080,7 @@
           "wasm": "generated/async__fused__0000__L7.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 56,
@@ -1008,6 +1100,7 @@
           "wasm": "generated/async__fused__0002__L59.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 101,
@@ -1027,6 +1120,7 @@
           "wasm": "generated/async__fused__0004__L104.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 148,
@@ -1051,6 +1145,7 @@
           "wasm": "generated/async__future-cancel-read-dropped__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 66,
@@ -1080,6 +1175,7 @@
           "wasm": "generated/async__future-cancel-write-completed__0000__L5.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 105,
@@ -1109,6 +1205,7 @@
           "wasm": "generated/async__future-cancel-write-dropped__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 57,
@@ -1138,6 +1235,7 @@
           "wasm": "generated/async__future-drop-writable-after-notified-drop__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 160,
@@ -1162,6 +1260,7 @@
           "wasm": "generated/async__future-read__0000__L7.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 65,
@@ -1181,6 +1280,7 @@
           "wasm": "generated/async__future-read__0002__L68.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 125,
@@ -1200,6 +1300,7 @@
           "wasm": "generated/async__future-read__0004__L128.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 190,
@@ -1219,6 +1320,7 @@
           "wasm": "generated/async__future-read__0006__L193.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 258,
@@ -1243,6 +1345,7 @@
           "wasm": "generated/async__futures-must-write__0000__L10.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 127,
@@ -1281,6 +1384,7 @@
           "wasm": "generated/async__futures-must-write2__0000__L5.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 39,
@@ -1305,6 +1409,7 @@
           "wasm": "generated/async__futures__0000__L5.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -1314,6 +1419,7 @@
           "wasm": "generated/async__futures__0001__L15.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -1323,6 +1429,7 @@
           "wasm": "generated/async__futures__0002__L27.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -1332,6 +1439,7 @@
           "wasm": "generated/async__futures__0003__L42.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -1341,6 +1449,7 @@
           "wasm": "generated/async__futures__0004__L54.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -1350,6 +1459,7 @@
           "wasm": "generated/async__futures__0005__L64.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -1359,6 +1469,7 @@
           "wasm": "generated/async__futures__0006__L74.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -1368,6 +1479,7 @@
           "wasm": "generated/async__futures__0007__L84.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         }
       ]
@@ -1382,6 +1494,7 @@
           "wasm": "generated/async__intra-futures__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 55,
@@ -1406,6 +1519,7 @@
           "wasm": "generated/async__intra-streams__0000__L5.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 56,
@@ -1425,6 +1539,7 @@
           "wasm": "generated/async__intra-streams__0002__L59.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 115,
@@ -1444,6 +1559,7 @@
           "wasm": "generated/async__intra-streams__0004__L118.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 176,
@@ -1463,6 +1579,7 @@
           "wasm": "generated/async__intra-streams__0006__L179.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 239,
@@ -1487,6 +1604,7 @@
           "wasm": "generated/async__join-during-sync-read__0000__L8.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 66,
@@ -1511,6 +1629,7 @@
           "wasm": "generated/async__lift__0000__L5.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         }
       ]
@@ -1525,6 +1644,7 @@
           "wasm": "generated/async__lower__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         }
       ]
@@ -1539,6 +1659,7 @@
           "wasm": "generated/async__many-params-with-retptr__0000__L9.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 176,
@@ -1614,6 +1735,7 @@
           "wasm": "generated/async__partial-stream-copies__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 243,
@@ -1643,6 +1765,7 @@
           "wasm": "generated/async__reenter-during-yield__0000__L5.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 81,
@@ -1667,6 +1790,7 @@
           "wasm": "generated/async__reentrance__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 92,
@@ -1696,6 +1820,7 @@
           "wasm": "generated/async__stackful__0000__L7.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -1705,6 +1830,7 @@
           "wasm": "generated/async__stackful__0001__L19.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 64,
@@ -1724,6 +1850,7 @@
           "wasm": "generated/async__stackful__0003__L67.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 107,
@@ -1743,6 +1870,7 @@
           "wasm": "generated/async__stackful__0005__L110.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -1752,6 +1880,7 @@
           "wasm": "generated/async__stackful__0006__L121.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -1761,6 +1890,7 @@
           "wasm": "generated/async__stackful__0007__L132.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         }
       ]
@@ -1775,6 +1905,7 @@
           "wasm": "generated/async__stream-big-read-and-writes__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 42,
@@ -1818,6 +1949,7 @@
           "wasm": "generated/async__stream-big-read-and-writes__0003__L47.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 87,
@@ -1842,6 +1974,7 @@
           "wasm": "generated/async__stream-cancel-finished-op__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -1851,6 +1984,9 @@
           "wasm": "generated/async__stream-cancel-finished-op__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__stream-cancel-finished-op__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 232,
@@ -1875,6 +2011,9 @@
           "wasm": "generated/async__stream-cancel-finished-op__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__stream-cancel-finished-op__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 234,
@@ -1899,6 +2038,9 @@
           "wasm": "generated/async__stream-cancel-finished-op__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__stream-cancel-finished-op__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 236,
@@ -1923,6 +2065,9 @@
           "wasm": "generated/async__stream-cancel-finished-op__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__stream-cancel-finished-op__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 239,
@@ -1947,6 +2092,9 @@
           "wasm": "generated/async__stream-cancel-finished-op__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__stream-cancel-finished-op__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 241,
@@ -1971,6 +2119,9 @@
           "wasm": "generated/async__stream-cancel-finished-op__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__stream-cancel-finished-op__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 243,
@@ -1995,6 +2146,9 @@
           "wasm": "generated/async__stream-cancel-finished-op__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__stream-cancel-finished-op__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 247,
@@ -2019,6 +2173,9 @@
           "wasm": "generated/async__stream-cancel-finished-op__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__stream-cancel-finished-op__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 249,
@@ -2043,6 +2200,9 @@
           "wasm": "generated/async__stream-cancel-finished-op__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__stream-cancel-finished-op__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 251,
@@ -2072,6 +2232,7 @@
           "wasm": "generated/async__stream-zero-ops__0000__L7.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 201,
@@ -2096,6 +2257,7 @@
           "wasm": "generated/async__streams-massive-send__0000__L10.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2105,6 +2267,9 @@
           "wasm": "generated/async__streams-massive-send__0000__L10.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__streams-massive-send__0000__L10.wasm"
+          },
           "actions": [
             {
               "line": 238,
@@ -2124,6 +2289,9 @@
           "wasm": "generated/async__streams-massive-send__0000__L10.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__streams-massive-send__0000__L10.wasm"
+          },
           "actions": [
             {
               "line": 240,
@@ -2148,6 +2316,7 @@
           "wasm": "generated/async__streams__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2157,6 +2326,7 @@
           "wasm": "generated/async__streams__0001__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2166,6 +2336,7 @@
           "wasm": "generated/async__streams__0002__L26.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2175,6 +2346,7 @@
           "wasm": "generated/async__streams__0003__L36.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2184,6 +2356,7 @@
           "wasm": "generated/async__streams__0004__L51.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2193,6 +2366,7 @@
           "wasm": "generated/async__streams__0005__L63.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2202,6 +2376,7 @@
           "wasm": "generated/async__streams__0006__L73.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2211,6 +2386,7 @@
           "wasm": "generated/async__streams__0007__L83.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2220,6 +2396,7 @@
           "wasm": "generated/async__streams__0008__L93.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2229,6 +2406,7 @@
           "wasm": "generated/async__streams__0009__L103.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2238,6 +2416,7 @@
           "wasm": "generated/async__streams__0010__L114.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2247,6 +2426,9 @@
           "wasm": "generated/async__streams__0010__L114.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__streams__0010__L114.wasm"
+          },
           "actions": [
             {
               "line": 186,
@@ -2266,6 +2448,9 @@
           "wasm": "generated/async__streams__0010__L114.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__streams__0010__L114.wasm"
+          },
           "actions": [
             {
               "line": 188,
@@ -2290,6 +2475,7 @@
           "wasm": "generated/async__subtask-wait__0000__L9.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 82,
@@ -2314,6 +2500,7 @@
           "wasm": "generated/async__sync-and-async-waitable__0000__L5.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 123,
@@ -2338,6 +2525,7 @@
           "wasm": "generated/async__sync-call-context-slots__0000__L9.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 76,
@@ -2362,6 +2550,7 @@
           "wasm": "generated/async__sync-call-context-slots__0002__L79.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 152,
@@ -2391,6 +2580,7 @@
           "wasm": "generated/async__sync-call-context-trap__0000__L6.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 47,
@@ -2415,6 +2605,7 @@
           "wasm": "generated/async__sync-call-context__0000__L7.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 61,
@@ -2439,6 +2630,7 @@
           "wasm": "generated/async__sync-call-context__0002__L64.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 126,
@@ -2463,6 +2655,7 @@
           "wasm": "generated/async__sync-call-context__0004__L129.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 207,
@@ -2487,6 +2680,7 @@
           "wasm": "generated/async__sync-call-context__0006__L210.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 298,
@@ -2511,6 +2705,7 @@
           "wasm": "generated/async__sync-call-context__0008__L301.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 389,
@@ -2535,6 +2730,7 @@
           "wasm": "generated/async__sync-call-context__0010__L392.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 447,
@@ -2559,6 +2755,7 @@
           "wasm": "generated/async__sync-call-context__0012__L450.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 544,
@@ -2588,6 +2785,7 @@
           "wasm": "generated/async__sync-streams__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 186,
@@ -2617,6 +2815,7 @@
           "wasm": "generated/async__task-builtins__0000__L7.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2626,6 +2825,7 @@
           "wasm": "generated/async__task-builtins__0001__L16.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2635,6 +2835,7 @@
           "wasm": "generated/async__task-builtins__0002__L25.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2644,6 +2845,7 @@
           "wasm": "generated/async__task-builtins__0003__L34.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2653,6 +2855,7 @@
           "wasm": "generated/async__task-builtins__0004__L45.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2662,6 +2865,7 @@
           "wasm": "generated/async__task-builtins__0005__L56.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2671,6 +2875,7 @@
           "wasm": "generated/async__task-builtins__0006__L65.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2680,6 +2885,7 @@
           "wasm": "generated/async__task-builtins__0007__L74.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -2689,6 +2895,7 @@
           "wasm": "generated/async__task-builtins__0008__L83.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 124,
@@ -2708,6 +2915,7 @@
           "wasm": "generated/async__task-builtins__0010__L128.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 201,
@@ -2732,6 +2940,7 @@
           "wasm": "generated/async__task-builtins__0012__L205.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 390,
@@ -2778,6 +2987,7 @@
           "wasm": "generated/async__task-builtins__0017__L396.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 466,
@@ -2797,6 +3007,7 @@
           "wasm": "generated/async__task-builtins__0019__L470.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 721,
@@ -2826,6 +3037,7 @@
           "wasm": "generated/async__task-deletion__0000__L11.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 323,
@@ -2967,6 +3179,7 @@
           "wasm": "generated/async__task-return-traps__0000__L5.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 19,
@@ -2986,6 +3199,7 @@
           "wasm": "generated/async__task-return-traps__0002__L21.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 56,
@@ -3005,6 +3219,7 @@
           "wasm": "generated/async__task-return-traps__0004__L58.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 91,
@@ -3024,6 +3239,7 @@
           "wasm": "generated/async__task-return-traps__0006__L93.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 104,
@@ -3043,6 +3259,7 @@
           "wasm": "generated/async__task-return-traps__0008__L106.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 118,
@@ -3062,6 +3279,7 @@
           "wasm": "generated/async__task-return-traps__0010__L121.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 135,
@@ -3081,6 +3299,7 @@
           "wasm": "generated/async__task-return-traps__0012__L138.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 150,
@@ -3105,6 +3324,7 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -3114,6 +3334,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 581,
@@ -3138,6 +3361,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 583,
@@ -3162,6 +3388,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 585,
@@ -3186,6 +3415,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 587,
@@ -3210,6 +3442,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 590,
@@ -3234,6 +3469,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 592,
@@ -3258,6 +3496,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 594,
@@ -3282,6 +3523,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 596,
@@ -3306,6 +3550,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 599,
@@ -3330,6 +3577,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 601,
@@ -3354,6 +3604,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 603,
@@ -3378,6 +3631,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 605,
@@ -3402,6 +3658,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 608,
@@ -3426,6 +3685,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 610,
@@ -3450,6 +3712,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 612,
@@ -3474,6 +3739,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 614,
@@ -3498,6 +3766,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 617,
@@ -3522,6 +3793,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 619,
@@ -3546,6 +3820,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 621,
@@ -3570,6 +3847,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 623,
@@ -3594,6 +3874,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 625,
@@ -3618,6 +3901,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 627,
@@ -3642,6 +3928,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 630,
@@ -3666,6 +3955,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 632,
@@ -3690,6 +3982,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 634,
@@ -3714,6 +4009,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 636,
@@ -3738,6 +4036,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 638,
@@ -3762,6 +4063,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 640,
@@ -3786,6 +4090,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 643,
@@ -3810,6 +4117,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 645,
@@ -3834,6 +4144,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 647,
@@ -3858,6 +4171,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 649,
@@ -3882,6 +4198,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 652,
@@ -3906,6 +4225,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 654,
@@ -3930,6 +4252,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 656,
@@ -3954,6 +4279,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 658,
@@ -3978,6 +4306,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 660,
@@ -4002,6 +4333,9 @@
           "wasm": "generated/async__trap-if-done__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 662,
@@ -4026,6 +4360,9 @@
           "wasm": "generated/async__trap-if-done__0077__L664.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-done__0000__L22.wasm"
+          },
           "actions": [
             {
               "line": 722,
@@ -4050,6 +4387,7 @@
           "wasm": "generated/async__trap-if-transfer-in-waitable-set__0000__L6.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -4059,6 +4397,9 @@
           "wasm": "generated/async__trap-if-transfer-in-waitable-set__0000__L6.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-transfer-in-waitable-set__0000__L6.wasm"
+          },
           "actions": [
             {
               "line": 49,
@@ -4078,6 +4419,9 @@
           "wasm": "generated/async__trap-if-transfer-in-waitable-set__0000__L6.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/async__trap-if-transfer-in-waitable-set__0000__L6.wasm"
+          },
           "actions": [
             {
               "line": 51,
@@ -4102,6 +4446,7 @@
           "wasm": "generated/async__wait-forever__0000__L5.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 63,
@@ -4126,6 +4471,7 @@
           "wasm": "generated/async__wait-forever2__0000__L5.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 75,
@@ -4150,6 +4496,7 @@
           "wasm": "generated/async__waitable-set-stale-entry__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -4159,6 +4506,9 @@
           "wasm": "generated/async__waitable-set-stale-entry__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__waitable-set-stale-entry__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 123,
@@ -4178,6 +4528,9 @@
           "wasm": "generated/async__waitable-set-stale-entry__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__waitable-set-stale-entry__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 125,
@@ -4197,6 +4550,9 @@
           "wasm": "generated/async__waitable-set-stale-entry__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__waitable-set-stale-entry__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 127,
@@ -4216,6 +4572,9 @@
           "wasm": "generated/async__waitable-set-stale-entry__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__waitable-set-stale-entry__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 129,
@@ -4235,6 +4594,9 @@
           "wasm": "generated/async__waitable-set-stale-entry__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__waitable-set-stale-entry__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 131,
@@ -4254,6 +4616,9 @@
           "wasm": "generated/async__waitable-set-stale-entry__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/async__waitable-set-stale-entry__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 133,
@@ -4278,6 +4643,7 @@
           "wasm": "generated/async__yield-when-cancelled__0000__L6.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 97,
@@ -4302,6 +4668,7 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -4311,6 +4678,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 204,
@@ -4335,6 +4705,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 206,
@@ -4378,6 +4751,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 209,
@@ -4421,6 +4797,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 215,
@@ -4445,6 +4824,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 217,
@@ -4488,6 +4870,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 220,
@@ -4531,6 +4916,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 225,
@@ -4555,6 +4943,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 227,
@@ -4598,6 +4989,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 230,
@@ -4641,6 +5035,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 238,
@@ -4729,6 +5126,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 244,
@@ -4817,6 +5217,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 253,
@@ -4841,6 +5244,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 255,
@@ -4884,6 +5290,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 258,
@@ -4927,6 +5336,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 270,
@@ -4951,6 +5363,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 272,
@@ -5039,6 +5454,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 278,
@@ -5127,6 +5545,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 286,
@@ -5151,6 +5572,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 288,
@@ -5194,6 +5618,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 291,
@@ -5237,6 +5664,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 296,
@@ -5261,6 +5691,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 298,
@@ -5304,6 +5737,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 301,
@@ -5347,6 +5783,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 309,
@@ -5435,6 +5874,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 315,
@@ -5523,6 +5965,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 324,
@@ -5547,6 +5992,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 326,
@@ -5590,6 +6038,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 332,
@@ -5614,6 +6065,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 334,
@@ -5684,6 +6138,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 339,
@@ -5754,6 +6211,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 347,
@@ -5778,6 +6238,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 349,
@@ -5821,6 +6284,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 355,
@@ -5845,6 +6311,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 357,
@@ -5888,6 +6357,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 360,
@@ -5931,6 +6403,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 369,
@@ -5955,6 +6430,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 371,
@@ -6025,6 +6503,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 376,
@@ -6095,6 +6576,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 384,
@@ -6119,6 +6603,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 386,
@@ -6162,6 +6649,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 389,
@@ -6205,6 +6695,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 395,
@@ -6229,6 +6722,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 397,
@@ -6272,6 +6768,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 400,
@@ -6315,6 +6814,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 405,
@@ -6339,6 +6841,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 407,
@@ -6382,6 +6887,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 413,
@@ -6406,6 +6914,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 415,
@@ -6449,6 +6960,9 @@
           "wasm": "generated/big-strings__0000__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/big-strings__0000__L14.wasm"
+          },
           "actions": [
             {
               "line": 418,
@@ -6497,6 +7011,7 @@
           "wasm": "generated/enum_discriminant__0000__L1.wasm",
           "message": "invalid variant discriminant",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         }
       ]
@@ -6511,6 +7026,7 @@
           "wasm": "generated/enums__0000__L1.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 54,
@@ -6554,6 +7070,7 @@
           "wasm": "generated/error-context-trap-in-post-return__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6563,6 +7080,9 @@
           "wasm": "generated/error-context-trap-in-post-return__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/error-context-trap-in-post-return__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 46,
@@ -6582,6 +7102,9 @@
           "wasm": "generated/error-context-trap-in-post-return__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/error-context-trap-in-post-return__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 48,
@@ -6601,6 +7124,9 @@
           "wasm": "generated/error-context-trap-in-post-return__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "Tester": "generated/error-context-trap-in-post-return__0000__L3.wasm"
+          },
           "actions": [
             {
               "line": 50,
@@ -6625,6 +7151,7 @@
           "wasm": "generated/exceptions__0000__L22.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 50,
@@ -6644,6 +7171,7 @@
           "wasm": "generated/exceptions__0002__L54.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 85,
@@ -6663,6 +7191,7 @@
           "wasm": "generated/exceptions__0004__L90.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 127,
@@ -6682,6 +7211,7 @@
           "wasm": "generated/exceptions__0006__L132.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 161,
@@ -6701,6 +7231,7 @@
           "wasm": "generated/exceptions__0008__L168.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 237,
@@ -6725,6 +7256,7 @@
           "wasm": "generated/fixed_length_lists__0000__L18.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 421,
@@ -6754,6 +7286,7 @@
           "wasm": "generated/gc__empty__0000__L8.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 47,
@@ -6773,6 +7306,7 @@
           "wasm": "generated/gc__empty__0002__L50.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 89,
@@ -6792,6 +7326,7 @@
           "wasm": "generated/gc__empty__0004__L92.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 130,
@@ -6816,6 +7351,7 @@
           "wasm": "generated/implements-disabled__0000__L3.wasm",
           "message": "the `cm-implements` feature is not active",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         }
       ]
@@ -6830,6 +7366,7 @@
           "wasm": "generated/implements__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         }
       ]
@@ -6844,6 +7381,7 @@
           "wasm": "generated/import__0000__L1.wasm",
           "message": "component export `x` is a reexport of an imported function which is not implemented",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6853,6 +7391,7 @@
           "wasm": "generated/import__0001__L7.wasm",
           "message": "expected instance found func",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6862,6 +7401,7 @@
           "wasm": "generated/import__0002__L15.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         }
       ]
@@ -6876,6 +7416,7 @@
           "wasm": "generated/instance__0000__L1.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6885,6 +7426,7 @@
           "wasm": "generated/instance__0001__L6.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6894,6 +7436,7 @@
           "wasm": "generated/instance__0002__L18.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6903,6 +7446,7 @@
           "wasm": "generated/instance__0003__L34.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6912,6 +7456,7 @@
           "wasm": "generated/instance__0004__L71.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6921,6 +7466,7 @@
           "wasm": "generated/instance__0005__L78.wasm",
           "message": "unreachable",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6930,6 +7476,7 @@
           "wasm": "generated/instance__0006__L104.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6939,6 +7486,7 @@
           "wasm": "generated/instance__0007__L130.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6948,6 +7496,7 @@
           "wasm": "generated/instance__0008__L161.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6957,6 +7506,7 @@
           "wasm": "generated/instance__0009__L182.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6966,6 +7516,7 @@
           "wasm": "generated/instance__0010__L191.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6975,6 +7526,7 @@
           "wasm": "generated/instance__0011__L216.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6984,6 +7536,7 @@
           "wasm": "generated/instance__0012__L224.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -6993,6 +7546,7 @@
           "wasm": "generated/instance__0013__L255.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7002,6 +7556,7 @@
           "wasm": "generated/instance__0014__L260.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7011,6 +7566,7 @@
           "wasm": "generated/instance__0015__L265.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7020,6 +7576,7 @@
           "wasm": "generated/instance__0016__L271.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7029,6 +7586,9 @@
           "wasm": "generated/instance__0017__L275.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C1": "generated/instance__0016__L271.wasm"
+          },
           "actions": []
         },
         {
@@ -7038,6 +7598,10 @@
           "wasm": "generated/instance__0016__L271.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C1": "generated/instance__0016__L271.wasm",
+            "C2": "generated/instance__0017__L275.wasm"
+          },
           "actions": []
         },
         {
@@ -7047,6 +7611,10 @@
           "wasm": "generated/instance__0016__L271.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C1": "generated/instance__0016__L271.wasm",
+            "C2": "generated/instance__0017__L275.wasm"
+          },
           "actions": []
         },
         {
@@ -7056,6 +7624,10 @@
           "wasm": "generated/instance__0017__L275.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C1": "generated/instance__0016__L271.wasm",
+            "C2": "generated/instance__0017__L275.wasm"
+          },
           "actions": []
         },
         {
@@ -7065,6 +7637,10 @@
           "wasm": "generated/instance__0017__L275.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C1": "generated/instance__0016__L271.wasm",
+            "C2": "generated/instance__0017__L275.wasm"
+          },
           "actions": []
         },
         {
@@ -7074,6 +7650,10 @@
           "wasm": "generated/instance__0022__L286.wasm",
           "message": "mismatched resource types",
           "generation_error": null,
+          "registrations": {
+            "C1": "generated/instance__0016__L271.wasm",
+            "C2": "generated/instance__0017__L275.wasm"
+          },
           "actions": []
         },
         {
@@ -7083,6 +7663,10 @@
           "wasm": "generated/instance__0023__L293.wasm",
           "message": "mismatched resource types",
           "generation_error": null,
+          "registrations": {
+            "C1": "generated/instance__0016__L271.wasm",
+            "C2": "generated/instance__0017__L275.wasm"
+          },
           "actions": []
         },
         {
@@ -7092,6 +7676,10 @@
           "wasm": "generated/instance__0024__L300.wasm",
           "message": "mismatched resource types",
           "generation_error": null,
+          "registrations": {
+            "C1": "generated/instance__0016__L271.wasm",
+            "C2": "generated/instance__0017__L275.wasm"
+          },
           "actions": []
         },
         {
@@ -7101,6 +7689,10 @@
           "wasm": "generated/instance__0025__L307.wasm",
           "message": "mismatched resource types",
           "generation_error": null,
+          "registrations": {
+            "C1": "generated/instance__0016__L271.wasm",
+            "C2": "generated/instance__0017__L275.wasm"
+          },
           "actions": []
         },
         {
@@ -7110,6 +7702,10 @@
           "wasm": "generated/instance__0026__L314.wasm",
           "message": "mismatched resource types",
           "generation_error": null,
+          "registrations": {
+            "C1": "generated/instance__0016__L271.wasm",
+            "C2": "generated/instance__0017__L275.wasm"
+          },
           "actions": []
         },
         {
@@ -7119,6 +7715,10 @@
           "wasm": "generated/instance__0027__L321.wasm",
           "message": "mismatched resource types",
           "generation_error": null,
+          "registrations": {
+            "C1": "generated/instance__0016__L271.wasm",
+            "C2": "generated/instance__0017__L275.wasm"
+          },
           "actions": []
         }
       ]
@@ -7133,6 +7733,7 @@
           "wasm": "generated/linking__0000__L1.wasm",
           "message": "was not found",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7142,6 +7743,7 @@
           "wasm": "generated/linking__0001__L6.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7151,6 +7753,9 @@
           "wasm": "generated/linking__0002__L7.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "i": "generated/linking__0001__L6.wasm"
+          },
           "actions": []
         },
         {
@@ -7160,6 +7765,9 @@
           "wasm": "generated/linking__0003__L10.wasm",
           "message": "expected module found instance",
           "generation_error": null,
+          "registrations": {
+            "i": "generated/linking__0001__L6.wasm"
+          },
           "actions": []
         },
         {
@@ -7169,6 +7777,9 @@
           "wasm": "generated/linking__0004__L13.wasm",
           "message": "expected function found instance",
           "generation_error": null,
+          "registrations": {
+            "i": "generated/linking__0001__L6.wasm"
+          },
           "actions": []
         },
         {
@@ -7178,6 +7789,9 @@
           "wasm": "generated/linking__0005__L16.wasm",
           "message": "was not found",
           "generation_error": null,
+          "registrations": {
+            "i": "generated/linking__0001__L6.wasm"
+          },
           "actions": []
         }
       ]
@@ -7192,6 +7806,7 @@
           "wasm": "generated/map-types__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         }
       ]
@@ -7206,6 +7821,7 @@
           "wasm": "generated/memory64__0000__L24.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 122,
@@ -7278,6 +7894,7 @@
           "wasm": "generated/modules__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7287,6 +7904,9 @@
           "wasm": "generated/modules__0001__L9.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0000__L4.wasm"
+          },
           "actions": []
         },
         {
@@ -7296,6 +7916,9 @@
           "wasm": "generated/modules__0002__L16.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0000__L4.wasm"
+          },
           "actions": []
         },
         {
@@ -7305,6 +7928,9 @@
           "wasm": "generated/modules__0003__L25.wasm",
           "message": "module export `the-export` not defined",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0000__L4.wasm"
+          },
           "actions": []
         },
         {
@@ -7314,6 +7940,9 @@
           "wasm": "generated/modules__0004__L35.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0000__L4.wasm"
+          },
           "actions": []
         },
         {
@@ -7323,6 +7952,9 @@
           "wasm": "generated/modules__0005__L42.wasm",
           "message": "module import `env::something` not defined",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0004__L35.wasm"
+          },
           "actions": []
         },
         {
@@ -7332,6 +7964,9 @@
           "wasm": "generated/modules__0006__L50.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0004__L35.wasm"
+          },
           "actions": []
         },
         {
@@ -7341,6 +7976,9 @@
           "wasm": "generated/modules__0007__L59.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0004__L35.wasm"
+          },
           "actions": []
         },
         {
@@ -7350,6 +7988,9 @@
           "wasm": "generated/modules__0008__L68.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0004__L35.wasm"
+          },
           "actions": []
         },
         {
@@ -7359,6 +8000,9 @@
           "wasm": "generated/modules__0009__L75.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0008__L68.wasm"
+          },
           "actions": []
         },
         {
@@ -7368,6 +8012,9 @@
           "wasm": "generated/modules__0010__L81.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0008__L68.wasm"
+          },
           "actions": []
         },
         {
@@ -7377,6 +8024,9 @@
           "wasm": "generated/modules__0011__L89.wasm",
           "message": "expected type `(func (param i32))`, found type `(func)`",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0008__L68.wasm"
+          },
           "actions": []
         },
         {
@@ -7386,6 +8036,9 @@
           "wasm": "generated/modules__0012__L99.wasm",
           "message": "expected global found func",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0008__L68.wasm"
+          },
           "actions": []
         },
         {
@@ -7395,6 +8048,9 @@
           "wasm": "generated/modules__0013__L109.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0008__L68.wasm"
+          },
           "actions": []
         },
         {
@@ -7404,6 +8060,9 @@
           "wasm": "generated/modules__0014__L119.wasm",
           "message": "expected global found func",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0013__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -7413,6 +8072,9 @@
           "wasm": "generated/modules__0015__L126.wasm",
           "message": "expected func found table",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0013__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -7422,6 +8084,9 @@
           "wasm": "generated/modules__0016__L133.wasm",
           "message": "expected func found memory",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0013__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -7431,6 +8096,9 @@
           "wasm": "generated/modules__0017__L140.wasm",
           "message": "expected func found global",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0013__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -7440,6 +8108,9 @@
           "wasm": "generated/modules__0018__L149.wasm",
           "message": "export `f` has the wrong type",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0013__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -7449,6 +8120,9 @@
           "wasm": "generated/modules__0019__L156.wasm",
           "message": "export `t` has the wrong type",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0013__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -7458,6 +8132,9 @@
           "wasm": "generated/modules__0020__L163.wasm",
           "message": "export `t` has the wrong type",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0013__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -7467,6 +8144,9 @@
           "wasm": "generated/modules__0021__L170.wasm",
           "message": "export `m` has the wrong type",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0013__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -7476,6 +8156,9 @@
           "wasm": "generated/modules__0022__L177.wasm",
           "message": "export `g` has the wrong type",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0013__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -7485,6 +8168,9 @@
           "wasm": "generated/modules__0023__L184.wasm",
           "message": "export `g` has the wrong type",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0013__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -7494,6 +8180,9 @@
           "wasm": "generated/modules__0024__L193.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0013__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -7503,6 +8192,9 @@
           "wasm": "generated/modules__0025__L202.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0013__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -7512,6 +8204,9 @@
           "wasm": "generated/modules__0026__L210.wasm",
           "message": "expected func found global",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm"
+          },
           "actions": []
         },
         {
@@ -7521,6 +8216,9 @@
           "wasm": "generated/modules__0027__L217.wasm",
           "message": "expected table found func",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm"
+          },
           "actions": []
         },
         {
@@ -7530,6 +8228,9 @@
           "wasm": "generated/modules__0028__L224.wasm",
           "message": "expected memory found func",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm"
+          },
           "actions": []
         },
         {
@@ -7539,6 +8240,9 @@
           "wasm": "generated/modules__0029__L231.wasm",
           "message": "expected global found func",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm"
+          },
           "actions": []
         },
         {
@@ -7548,6 +8252,9 @@
           "wasm": "generated/modules__0030__L240.wasm",
           "message": "module import `::` has the wrong type",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm"
+          },
           "actions": []
         },
         {
@@ -7557,6 +8264,9 @@
           "wasm": "generated/modules__0031__L247.wasm",
           "message": "module import `::` has the wrong type",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm"
+          },
           "actions": []
         },
         {
@@ -7566,6 +8276,9 @@
           "wasm": "generated/modules__0032__L254.wasm",
           "message": "module import `::` has the wrong type",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm"
+          },
           "actions": []
         },
         {
@@ -7575,6 +8288,9 @@
           "wasm": "generated/modules__0033__L261.wasm",
           "message": "module import `::` has the wrong type",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm"
+          },
           "actions": []
         },
         {
@@ -7584,6 +8300,9 @@
           "wasm": "generated/modules__0034__L268.wasm",
           "message": "module import `::` has the wrong type",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm"
+          },
           "actions": []
         },
         {
@@ -7593,6 +8312,9 @@
           "wasm": "generated/modules__0035__L275.wasm",
           "message": "module import `::` has the wrong type",
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm"
+          },
           "actions": []
         },
         {
@@ -7602,6 +8324,9 @@
           "wasm": "generated/modules__0036__L284.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm"
+          },
           "actions": []
         },
         {
@@ -7611,6 +8336,9 @@
           "wasm": "generated/modules__0037__L293.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm"
+          },
           "actions": []
         },
         {
@@ -7620,6 +8348,10 @@
           "wasm": "generated/modules__0038__L299.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm",
+            "src": "generated/modules__0037__L293.wasm"
+          },
           "actions": []
         },
         {
@@ -7629,6 +8361,11 @@
           "wasm": "generated/modules__0039__L316.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm",
+            "reexport": "generated/modules__0038__L299.wasm",
+            "src": "generated/modules__0037__L293.wasm"
+          },
           "actions": []
         },
         {
@@ -7638,6 +8375,11 @@
           "wasm": "generated/modules__0040__L369.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm",
+            "reexport": "generated/modules__0038__L299.wasm",
+            "src": "generated/modules__0037__L293.wasm"
+          },
           "actions": []
         },
         {
@@ -7647,6 +8389,12 @@
           "wasm": "generated/modules__0041__L417.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm",
+            "provider": "generated/modules__0040__L369.wasm",
+            "reexport": "generated/modules__0038__L299.wasm",
+            "src": "generated/modules__0037__L293.wasm"
+          },
           "actions": []
         },
         {
@@ -7656,6 +8404,12 @@
           "wasm": "generated/modules__0042__L482.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm",
+            "provider": "generated/modules__0040__L369.wasm",
+            "reexport": "generated/modules__0038__L299.wasm",
+            "src": "generated/modules__0037__L293.wasm"
+          },
           "actions": []
         },
         {
@@ -7665,6 +8419,13 @@
           "wasm": "generated/modules__0043__L485.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "foo": "generated/modules__0025__L202.wasm",
+            "provider": "generated/modules__0040__L369.wasm",
+            "reexport": "generated/modules__0038__L299.wasm",
+            "src": "generated/modules__0037__L293.wasm",
+            "tag-module": "generated/modules__0042__L482.wasm"
+          },
           "actions": []
         }
       ]
@@ -7679,6 +8440,7 @@
           "wasm": "generated/nested-many-instantiations__0000__L1.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 55,
@@ -7708,6 +8470,7 @@
           "wasm": "generated/nested__0000__L2.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7717,6 +8480,7 @@
           "wasm": "generated/nested__0001__L7.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7726,6 +8490,7 @@
           "wasm": "generated/nested__0002__L14.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7735,6 +8500,7 @@
           "wasm": "generated/nested__0003__L24.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7744,6 +8510,7 @@
           "wasm": "generated/nested__0004__L36.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7753,6 +8520,7 @@
           "wasm": "generated/nested__0005__L70.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7762,6 +8530,7 @@
           "wasm": "generated/nested__0006__L100.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7771,6 +8540,7 @@
           "wasm": "generated/nested__0007__L128.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7780,6 +8550,9 @@
           "wasm": "generated/nested__0008__L149.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "c": "generated/nested__0007__L128.wasm"
+          },
           "actions": []
         },
         {
@@ -7789,6 +8562,9 @@
           "wasm": "generated/nested__0009__L175.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "c": "generated/nested__0007__L128.wasm"
+          },
           "actions": []
         },
         {
@@ -7798,6 +8574,9 @@
           "wasm": "generated/nested__0010__L213.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "c": "generated/nested__0007__L128.wasm"
+          },
           "actions": []
         },
         {
@@ -7807,6 +8586,9 @@
           "wasm": "generated/nested__0011__L219.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "c": "generated/nested__0010__L213.wasm"
+          },
           "actions": []
         },
         {
@@ -7816,6 +8598,9 @@
           "wasm": "generated/nested__0012__L249.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "c": "generated/nested__0010__L213.wasm"
+          },
           "actions": []
         },
         {
@@ -7825,6 +8610,10 @@
           "wasm": "generated/nested__0013__L255.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/nested__0012__L249.wasm",
+            "c": "generated/nested__0010__L213.wasm"
+          },
           "actions": []
         },
         {
@@ -7834,6 +8623,10 @@
           "wasm": "generated/nested__0014__L264.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/nested__0013__L255.wasm",
+            "c": "generated/nested__0010__L213.wasm"
+          },
           "actions": []
         },
         {
@@ -7843,6 +8636,10 @@
           "wasm": "generated/nested__0015__L312.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/nested__0013__L255.wasm",
+            "c": "generated/nested__0010__L213.wasm"
+          },
           "actions": []
         },
         {
@@ -7852,6 +8649,10 @@
           "wasm": "generated/nested__0016__L322.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/nested__0013__L255.wasm",
+            "c": "generated/nested__0010__L213.wasm"
+          },
           "actions": []
         },
         {
@@ -7861,6 +8662,10 @@
           "wasm": "generated/nested__0017__L374.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/nested__0016__L322.wasm",
+            "c": "generated/nested__0010__L213.wasm"
+          },
           "actions": []
         },
         {
@@ -7870,6 +8675,10 @@
           "wasm": "generated/nested__0018__L410.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/nested__0016__L322.wasm",
+            "c": "generated/nested__0010__L213.wasm"
+          },
           "actions": []
         }
       ]
@@ -7884,6 +8693,7 @@
           "wasm": "generated/resources__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7893,6 +8703,7 @@
           "wasm": "generated/resources__0001__L37.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 56,
@@ -7912,6 +8723,7 @@
           "wasm": "generated/resources__0003__L59.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 78,
@@ -7931,6 +8743,7 @@
           "wasm": "generated/resources__0005__L81.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7940,6 +8753,7 @@
           "wasm": "generated/resources__0006__L166.wasm",
           "message": "was not found",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7949,6 +8763,7 @@
           "wasm": "generated/resources__0007__L173.wasm",
           "message": "expected resource found func",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7958,6 +8773,7 @@
           "wasm": "generated/resources__0008__L182.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7967,6 +8783,7 @@
           "wasm": "generated/resources__0009__L191.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7976,6 +8793,7 @@
           "wasm": "generated/resources__0010__L200.wasm",
           "message": "mismatched resource types",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7985,6 +8803,7 @@
           "wasm": "generated/resources__0011__L211.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -7994,6 +8813,7 @@
           "wasm": "generated/resources__0012__L220.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8003,6 +8823,7 @@
           "wasm": "generated/resources__0013__L271.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 296,
@@ -8022,6 +8843,7 @@
           "wasm": "generated/resources__0015__L299.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 337,
@@ -8050,6 +8872,7 @@
           "wasm": "generated/resources__0018__L341.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 378,
@@ -8078,6 +8901,7 @@
           "wasm": "generated/resources__0021__L383.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 435,
@@ -8097,6 +8921,7 @@
           "wasm": "generated/resources__0023__L438.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 481,
@@ -8116,6 +8941,7 @@
           "wasm": "generated/resources__0025__L485.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 526,
@@ -8180,6 +9006,7 @@
           "wasm": "generated/resources__0032__L537.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 592,
@@ -8244,6 +9071,7 @@
           "wasm": "generated/resources__0039__L600.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8253,6 +9081,7 @@
           "wasm": "generated/resources__0040__L645.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 665,
@@ -8272,6 +9101,7 @@
           "wasm": "generated/resources__0042__L668.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8281,6 +9111,7 @@
           "wasm": "generated/resources__0043__L748.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8290,6 +9121,7 @@
           "wasm": "generated/resources__0044__L812.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8299,6 +9131,7 @@
           "wasm": "generated/resources__0045__L889.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 927,
@@ -8318,6 +9151,7 @@
           "wasm": "generated/resources__0047__L930.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 961,
@@ -8337,6 +9171,7 @@
           "wasm": "generated/resources__0049__L963.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 1054,
@@ -8356,6 +9191,7 @@
           "wasm": "generated/resources__0051__L1057.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8365,6 +9201,9 @@
           "wasm": "generated/resources__0051__L1057.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/resources__0051__L1057.wasm"
+          },
           "actions": [
             {
               "line": 1091,
@@ -8384,6 +9223,9 @@
           "wasm": "generated/resources__0051__L1057.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/resources__0051__L1057.wasm"
+          },
           "actions": [
             {
               "line": 1093,
@@ -8403,6 +9245,9 @@
           "wasm": "generated/resources__0056__L1096.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/resources__0051__L1057.wasm"
+          },
           "actions": [
             {
               "line": 1126,
@@ -8427,6 +9272,7 @@
           "wasm": "generated/restrictions__0000__L1.wasm",
           "message": "root-level component imports are not supported",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8436,6 +9282,7 @@
           "wasm": "generated/restrictions__0001__L5.wasm",
           "message": "exporting a component from the root component is not supported",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8445,6 +9292,7 @@
           "wasm": "generated/restrictions__0002__L9.wasm",
           "message": "component export `f` is a reexport of an imported function which is not implemented",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8454,6 +9302,7 @@
           "wasm": "generated/restrictions__0003__L16.wasm",
           "message": "root-level component imports are not supported",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         }
       ]
@@ -8468,6 +9317,7 @@
           "wasm": "generated/simple__0000__L1.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8477,6 +9327,7 @@
           "wasm": "generated/simple__0001__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8486,6 +9337,7 @@
           "wasm": "generated/simple__0002__L7.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8495,6 +9347,7 @@
           "wasm": "generated/simple__0003__L13.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8504,6 +9357,7 @@
           "wasm": "generated/simple__0004__L24.wasm",
           "message": "root-level component imports are not supported",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8513,6 +9367,7 @@
           "wasm": "generated/simple__0005__L30.wasm",
           "message": "exporting a component from the root component is not supported",
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8522,6 +9377,7 @@
           "wasm": "generated/simple__0006__L36.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 42,
@@ -8546,6 +9402,7 @@
           "wasm": "generated/string-transcode-invalid__0000__L5.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 62,
@@ -8570,6 +9427,7 @@
           "wasm": "generated/strings__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8579,6 +9437,9 @@
           "wasm": "generated/strings__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/strings__0000__L4.wasm"
+          },
           "actions": [
             {
               "line": 21,
@@ -8598,6 +9459,9 @@
           "wasm": "generated/strings__0000__L4.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/strings__0000__L4.wasm"
+          },
           "actions": [
             {
               "line": 23,
@@ -8617,6 +9481,9 @@
           "wasm": "generated/strings__0005__L26.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/strings__0000__L4.wasm"
+          },
           "actions": [
             {
               "line": 73,
@@ -8636,6 +9503,9 @@
           "wasm": "generated/strings__0007__L76.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/strings__0000__L4.wasm"
+          },
           "actions": [
             {
               "line": 122,
@@ -8655,6 +9525,9 @@
           "wasm": "generated/strings__0009__L125.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/strings__0000__L4.wasm"
+          },
           "actions": [
             {
               "line": 173,
@@ -8674,6 +9547,9 @@
           "wasm": "generated/strings__0011__L176.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/strings__0000__L4.wasm"
+          },
           "actions": [
             {
               "line": 223,
@@ -8693,6 +9569,9 @@
           "wasm": "generated/strings__0013__L229.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/strings__0000__L4.wasm"
+          },
           "actions": [
             {
               "line": 307,
@@ -8712,6 +9591,9 @@
           "wasm": "generated/strings__0015__L312.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/strings__0000__L4.wasm"
+          },
           "actions": [
             {
               "line": 379,
@@ -8736,6 +9618,7 @@
           "wasm": "generated/tags__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         }
       ]
@@ -8750,6 +9633,7 @@
           "wasm": "generated/trap__0000__L3.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": [
             {
               "line": 30,
@@ -8774,6 +9658,7 @@
           "wasm": "generated/types__0000__L1.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8783,6 +9668,7 @@
           "wasm": "generated/types__0001__L54.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8792,6 +9678,7 @@
           "wasm": "generated/types__0002__L94.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {},
           "actions": []
         },
         {
@@ -8801,6 +9688,9 @@
           "wasm": "generated/types__0003__L109.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/types__0002__L94.wasm"
+          },
           "actions": []
         },
         {
@@ -8810,6 +9700,9 @@
           "wasm": "generated/types__0004__L119.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/types__0003__L109.wasm"
+          },
           "actions": [
             {
               "line": 128,
@@ -9105,6 +9998,9 @@
           "wasm": "generated/types__0020__L144.wasm",
           "message": "type nesting is too deep",
           "generation_error": null,
+          "registrations": {
+            "C": "generated/types__0003__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -9114,6 +10010,9 @@
           "wasm": "generated/types__0021__L251.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/types__0003__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -9123,6 +10022,9 @@
           "wasm": "generated/types__0022__L271.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/types__0003__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -9132,6 +10034,9 @@
           "wasm": "generated/types__0023__L278.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/types__0003__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -9141,6 +10046,9 @@
           "wasm": "generated/types__0024__L289.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/types__0003__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -9150,6 +10058,9 @@
           "wasm": "generated/types__0025__L298.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/types__0003__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -9159,6 +10070,9 @@
           "wasm": "generated/types__0026__L307.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/types__0003__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -9168,6 +10082,9 @@
           "wasm": "generated/types__0027__L325.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/types__0003__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -9177,6 +10094,9 @@
           "wasm": "generated/types__0028__L331.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/types__0003__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -9186,6 +10106,9 @@
           "wasm": "generated/types__0029__L339.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/types__0003__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -9195,6 +10118,9 @@
           "wasm": "generated/types__0030__L348.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/types__0003__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -9204,6 +10130,9 @@
           "wasm": "generated/types__0031__L357.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "C": "generated/types__0003__L109.wasm"
+          },
           "actions": []
         },
         {
@@ -9213,6 +10142,10 @@
           "wasm": "generated/types__0031__L357.wasm",
           "message": null,
           "generation_error": null,
+          "registrations": {
+            "A": "generated/types__0031__L357.wasm",
+            "C": "generated/types__0003__L109.wasm"
+          },
           "actions": [
             {
               "line": 376,

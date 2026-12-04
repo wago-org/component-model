@@ -1,0 +1,51 @@
+(component
+  (component $source
+    (type $stream (stream u8))
+    (type $result (tuple $stream u32))
+    (core func $new (canon stream.new $stream))
+    (core func $close (canon stream.drop-writable $stream))
+    (core module $body
+      (import "" "new" (func $new (result i64)))
+      (import "" "close" (func $close (param i32)))
+      (memory (export "memory") 1)
+      (func (export "produce") (result i32) (local $h i64)
+        (local.set $h (call $new))
+        (call $close (i32.wrap_i64 (i64.shr_u (local.get $h) (i64.const 32))))
+        (i32.store (i32.const 0) (i32.wrap_i64 (local.get $h)))
+        (i32.store (i32.const 4) (i32.const 42))
+        (i32.const 0)))
+    (core instance $i (instantiate $body (with "" (instance
+      (export "new" (func $new))
+      (export "close" (func $close))))))
+    (alias core export $i "memory" (core memory $mem))
+    (func (export "produce") (result $result)
+      (canon lift (core func $i "produce") (memory $mem))))
+
+  (component $sink
+    (type $stream (stream u8))
+    (type $result (tuple $stream u32))
+    (import "produce" (func $produce (result $result)))
+    (core module $memory (memory (export "memory") 1))
+    (core instance $m (instantiate $memory))
+    (alias core export $m "memory" (core memory $mem))
+    (core func $lower (canon lower (func $produce) (memory $mem)))
+    (core func $drop (canon stream.drop-readable $stream))
+    (core module $consumer
+      (import "" "memory" (memory 1))
+      (import "" "produce" (func $produce (param i32)))
+      (import "" "drop" (func $drop (param i32)))
+      (func (export "run") (result i32)
+        (call $produce (i32.const 0))
+        (call $drop (i32.load (i32.const 0)))
+        (i32.load (i32.const 4))))
+    (core instance $c (instantiate $consumer (with "" (instance
+      (export "memory" (memory $mem))
+      (export "produce" (func $lower))
+      (export "drop" (func $drop))))))
+    (func (export "run") (result u32) (canon lift (core func $c "run"))))
+
+  (instance $source-instance (instantiate $source))
+  (alias export $source-instance "produce" (func $produce))
+  (instance $sink-instance (instantiate $sink (with "produce" (func $produce))))
+  (alias export $sink-instance "run" (func $run))
+  (export "run" (func $run)))

@@ -52,7 +52,6 @@
 package instance
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -137,7 +136,8 @@ func putCoreValueSlice(p *[]abi.CoreValue) {
 // core/host modules plus, for each component-level exported function, the
 // binding needed to call it through its canon lift signature.
 type Instance struct {
-	resolve abi.Resolver
+	resolve             abi.Resolver
+	streamFutureLayouts *streamFutureLayoutCache
 
 	// syncCallMu is the instance execution lease. It serializes every top-level
 	// Call and is held across the full lifetime of a PendingCall. Re-entry in
@@ -145,14 +145,17 @@ type Instance struct {
 	syncCallMu sync.Mutex
 
 	// --- CallAsync (host-side non-blocking calls, callasync.go) ---
-	asyncActive atomic.Bool       // a CallAsync is outstanding; external AsyncCall.Resolve queues instead of erroring
-	amu         sync.Mutex        // guards mailbox, pending, PendingCall.closed, and acond
-	acond       *sync.Cond        // signalled on a queued completion or on finish
-	mailbox     []asyncCompletion // external completions awaiting the driver
-	pending     *PendingCall      // the outstanding CallAsync, if any
+	amu     sync.Mutex        // guards mailbox, pending, PendingCall.closed, and acond
+	acond   *sync.Cond        // signalled on a queued completion or on finish
+	mailbox []asyncCompletion // external completions awaiting the driver
+	pending *PendingCall      // the outstanding CallAsync, if any
 
 	// exports maps a component export name to the binding that backs it.
 	exports map[string]*boundExport
+
+	// componentExports retains first-class component values exported by this
+	// instance. Instantiating a retained definition still creates fresh state.
+	componentExports map[string]componentValue
 
 	// instanceExports indexes exports a second way, by instance name then
 	// member name, for CallExport's fast path -- see buildInstanceExportIndex
@@ -164,6 +167,9 @@ type Instance struct {
 	// closers are every module instantiated for this component (core guest
 	// modules and synthetic host modules), closed in reverse order by Close.
 	closers []api.Module
+	// ownedCompileCache lives through all core and nested instances of a
+	// one-shot graph. Prepared components own their cache separately.
+	ownedCompileCache *CompileCache
 
 	// subInstances are recursively-instantiated nested component instances
 	// (comp.Instances) whose exports this component links to or re-exports --
@@ -171,6 +177,9 @@ type Instance struct {
 	// modules, so Close must close them too (their boundExports we re-expose
 	// stay valid until then). Empty for a flat single-component instance.
 	subInstances []*Instance
+	// instanceChildren indexes the same children by their component instance
+	// index for resolving aliases of nested instance exports.
+	instanceChildren map[int]*Instance
 
 	// resourceDtors maps a canonical resource DEFINITION type index (this
 	// component's own TypeSpace index of a ResourceDesc that declares a dtor) to
@@ -193,7 +202,7 @@ type Instance struct {
 	// this instance IMPORTS to the resourceIdentity of the sub-instance that
 	// ultimately DEFINES it -- populated (only for resources actually
 	// received through a composition instantiate-arg) by
-	// instantiateNestedInstances, regardless of whether this instance itself
+	// linkNestedGraph, regardless of whether this instance itself
 	// re-exports the resource under any name. See originOf and
 	// translateResourceFD's use of it: a provider's resource type index that
 	// isn't among ITS OWN exports (e.g. a component that merely re-uses a
@@ -204,6 +213,10 @@ type Instance struct {
 	// that, since the provider's own exports never mention the resource by
 	// name. nil for an instance that imports no resources via composition.
 	resourceOrigin map[uint32]resourceIdentity
+
+	// Retained to forward named host resource registrations through instance
+	// exports during composition.
+	hostResourceConfig *config
 
 	// comp is the decoded component this instance was instantiated from, read by
 	// a parent composition when wiring this instance's exported resources into a
@@ -222,6 +235,12 @@ type Instance struct {
 	// engine (graph.go); zero for the simpler single-module paths, which
 	// callers can already infer have exactly one. See CoreModuleCount.
 	coreModuleCount int
+
+	// coreModules retains component-level core module exports by name. Values
+	// are raw core Wasm bytes and are copied when exposed to callers.
+	coreModules  map[string][]byte
+	valueExports map[string]abi.Value
+	inlineValues map[uint32]abi.Value
 
 	// wasiCalls records, in the order the graph engine wired them, the
 	// "iface.func" name of every canon lower it resolved (WASI or not) --
@@ -250,7 +269,7 @@ type Instance struct {
 	// cross-instance resumption (guest<->guest async lower, §3) requires
 	// that A's WAIT drive can resume B's parked task, so every Instance in
 	// one composition TREE shares the same *sched, created by the root
-	// instantiation and inherited by instantiateNestedInstances via
+	// instantiation and inherited by linkNestedGraph via
 	// subCfg.sharedSched. A flat (non-composed) instance is its own tree
 	// root and behaves exactly as before this change (its own private
 	// scheduler, just heap-allocated instead of inline).
@@ -269,7 +288,8 @@ type Instance struct {
 	// they are ordinary core funcs with no other way to reach the call in
 	// progress. nil outside an async call, and always nil for a purely
 	// synchronous Instance.
-	activeTask *task
+	activeTask  *task
+	reallocTask *task // spare context slots for synchronous guest allocation
 
 	// exclusiveHeld mirrors the reference's inst.exclusive_thread (collapsed
 	// to a bool: there is at most one task, so "who holds it" is always
@@ -299,11 +319,8 @@ type Instance struct {
 	// mayEnter/mayLeave mirror the reference's inst.may_enter/may_leave --
 	// real trap-bearing gates: mayEnter guards re-entrant Call into an
 	// async export from within another call on the same Instance (Store
-	// .lift's trap_if(!may_enter_from)); mayLeave guards every async
-	// builtin (their trap_if(!may_leave)). Initialized true (see
-	// instantiateGraph); this milestone never toggles mayLeave false
-	// anywhere (that only matters once a sync post-return context needs to
-	// reject async builtins, which first-light's shape never exercises).
+	// .lift's trap_if(!may_enter_from)); mayLeave guards canonical lowers and
+	// builtins that are forbidden while a post-return function runs.
 	mayEnter bool
 	mayLeave bool
 
@@ -318,19 +335,16 @@ type Instance struct {
 	// instead of nested-driving the shared scheduler -- see guestTask.block
 	// and docs/component-model-async-final3-fable.md §1. Instances without
 	// such sites (the overwhelmingly common case: async lowers + callback
-	// WAITs only) never pay a goroutine.
+	// WAITs only) never pay a goroutine. Plain synchronous lifts use this
+	// flag to track an implicit task even when no other builtin needs it.
 	mayBlockSync bool
 
 	// syncTaskNeeded is set at graph-bind time when this instance wires any
 	// canon builtin that resolves the CURRENT TASK at call time (task.return,
 	// task.cancel, context.get/set, backpressure.inc/dec, waitable-set.wait/
-	// poll -- the requireActiveTask/blockingTask family, async_builtins.go).
-	// Only then does invokeEntered install an implicit sync task (the
-	// reference's canon_lift creates a Task for EVERY call,
-	// definitions.py:2144-2202; current_task() always resolves, :315-316).
-	// False for every component with no such canon -- the sync call path
-	// stays byte-identical (no activeTask write, no allocation, concurrent
-	// sync Call stays race-free).
+	// poll -- the requireActiveTask/blockingTask family, async_builtins.go)
+	// or a synchronous lower of an async guest export. A plain lift can
+	// skip the implicit task when neither this nor mayBlockSync is set.
 	syncTaskNeeded bool
 
 	// syncBase is the innermost implicit sync task currently beneath this
@@ -375,14 +389,9 @@ type Instance struct {
 	// false; never true for an instance that has never had a call fail.
 	poisoned atomic.Bool
 
-	// inHostCall counts nested host-import invocations currently on the Go
-	// call stack (bracketed by buildHostWrapper/buildAsyncHostWrapper). Along
-	// with sched.pumping, it is how requireSchedulable (stream_host.go)
-	// proves a StreamWriter/StreamReader/FutureWriter/FutureReader call is
-	// happening on the instance's driving goroutine rather than from an
-	// arbitrary concurrent goroutine (docs/component-model-async-phase2-design.md
-	// §3.2). Phase 2 addition; always 0 for a component with no async host
-	// import in flight.
+	// inHostCall marks host imports and stream or future callbacks on the
+	// driving goroutine. Together with sched.pumping it allows these callbacks
+	// to operate on their handles while the guest task is active.
 	inHostCall int
 }
 
@@ -396,6 +405,16 @@ func (in *Instance) releaseAsyncExecution()    { in.syncCallMu.Unlock() }
 // embedded core module; see needsGraphPath.
 func (in *Instance) CoreModuleCount() int { return in.coreModuleCount }
 
+// CoreModule returns a copy of the raw core WebAssembly module exported under
+// name. The returned bytes can be passed directly to WithCoreModule.
+func (in *Instance) CoreModule(name string) ([]byte, bool) {
+	module, ok := in.coreModules[name]
+	if !ok {
+		return nil, false
+	}
+	return append([]byte(nil), module...), true
+}
+
 // WASICalls returns the "iface.func" name of every canon-lower this
 // Instance's graph engine wired up, in the order they were declared in the
 // component binary. Only meaningful for a component instantiated via the
@@ -406,9 +425,11 @@ func (in *Instance) WASICalls() []string { return in.wasiCalls }
 // it and to the module that provides the linear memory / cabi_realloc used to
 // lower parameters and lift results across the call.
 type boundExport struct {
-	mod      api.Module      // exports funcName; its Memory() backs lower/lift
-	funcName string          // core export name to call
-	fd       binary.FuncDesc // component-level func type (lift signature)
+	encoding abi.StringEncoding
+	mod      api.Module       // exports funcName; its Memory() backs lower/lift
+	funcName string           // core export name to call
+	fd       binary.FuncDesc  // component-level func type (lift signature)
+	host     *boundHostExport // a directly re-exported Go import
 
 	// resolve is the type resolver fd's own TypeRefs were resolved through at
 	// bind time (finalizeBoundExport) -- i.e. the DEFINING component's own
@@ -431,13 +452,9 @@ type boundExport struct {
 	// on demand (to turn a spec-test JSON fixture into an abi.Value).
 	resolve abi.Resolver
 
-	// postReturnFuncName is the core export to call, on mod, after lifting
-	// the result -- the canon lift's post-return option (CanonOpt kind
-	// 0x05). Empty when the lift declares no post-return. Per
-	// definitions.py's canon_lift, it is called with the same flat core
-	// values the lift produced (not the lifted abi.Value), after lifting has
-	// finished reading them, so the guest can free/reuse any memory the call
-	// allocated (e.g. a returned string's backing bytes).
+	// postReturnFuncName is the diagnostic name of the core export called
+	// after lifting the result. It receives the original flat core values
+	// so the guest can release memory used for the results.
 	postReturnFuncName string
 
 	// reallocFuncName is the core export naming the canon lift's realloc option
@@ -455,11 +472,12 @@ type boundExport struct {
 	// lift's own core func (legal per the ABI: the option is a plain core
 	// func index, not required to co-locate with the lift's core func --
 	// cross-abi-calls.wast's $Memory/$Core split). nil means reallocFuncName
-	// (if any) lives on mod, the common case. The memory itself needs no
-	// twin field: mod reaches the shared memory through its own (imported)
-	// memory index space, and lowering reads bytes via memoryBytesOf(mod) as
-	// today -- see resolveReallocFuncGraph's doc.
+	// (if any) lives on mod, the common case.
 	reallocMod api.Module
+
+	// memory is the exact core memory selected by the canon lift.
+	// It can belong to a different instance from the lifted function.
+	memory api.Memory
 
 	// home is the *Instance this export's async runtime state (activeTask,
 	// exclusiveHeld, mayEnter, numWaitingToEnter, ...) actually lives on --
@@ -515,9 +533,8 @@ type boundExport struct {
 	// once, reuse" -- and invoke() used to call ExportedFunction 2-3 times
 	// per Call (core func, cabi_realloc, post-return).
 	//
-	// coreFn/postReturnFn may be nil (mod doesn't export the name); invoke()
-	// keeps the exact same nil-check/error message it always surfaced from a
-	// failed lookup, just against the cached field instead of a fresh one.
+	// postReturnFn is nil if the lift has no post-return option. The graph
+	// resolves the declared function on its target instance during binding.
 	// reallocFn is nil when mod exports no "cabi_realloc" -- reallocOf's
 	// lazy nil-check semantics (fail only when actually needed) are
 	// preserved by cachedReallocOf.
@@ -529,7 +546,8 @@ type boundExport struct {
 	// (finalizeBoundExport), so invoke's per-call abi.Realloc is a stack struct
 	// literal rather than a fresh closure. nil when the module exports no
 	// cabi_realloc (then abi.Realloc.grow fails loud).
-	reallocCall func(context.Context, uint32, uint32, uint32, uint32) (uint32, error)
+	reallocCall   func(context.Context, uint32, uint32, uint32, uint32) (uint32, error)
+	reallocMemory api.Memory
 
 	// The fields below cache fd's ABI flattening / type resolution, computed
 	// once at bind time (finalizeBoundExport) instead of on every invoke()
@@ -570,13 +588,14 @@ type boundExport struct {
 	paramsSpill bool
 	paramTuple  binary.TupleDesc
 
-	hasResult        bool
-	tooManyResults   int // > 0: fd declares this many (>1) named results
-	resultType       binary.TypeDesc
-	resultUsesMemory bool
-	resultFlatKinds  []string
-	resultStep       abi.LiftStep // compiled result-lift plan (see abi.CompileLift)
-	resultErr        error
+	hasResult         bool
+	tooManyResults    int // > 0: fd declares this many (>1) named results
+	resultType        binary.TypeDesc
+	resultUsesMemory  bool
+	resultNestedAsync bool
+	resultFlatKinds   []string
+	resultStep        abi.LiftStep // compiled result-lift plan (see abi.CompileLift)
+	resultErr         error
 }
 
 // finalizeBoundExport resolves be's core func handles and precomputes its ABI
@@ -610,13 +629,14 @@ type boundExportABI struct {
 	paramsSpill      bool             // params flatten beyond MaxFlatParams -> stored to memory as a tuple
 	paramTuple       binary.TupleDesc // the whole-param-list tuple, valid when paramsSpill
 
-	hasResult        bool
-	tooManyResults   int
-	resultType       binary.TypeDesc
-	resultUsesMemory bool
-	resultFlatKinds  []string
-	resultStep       abi.LiftStep
-	resultErr        error
+	hasResult         bool
+	tooManyResults    int
+	resultType        binary.TypeDesc
+	resultUsesMemory  bool
+	resultNestedAsync bool
+	resultFlatKinds   []string
+	resultStep        abi.LiftStep
+	resultErr         error
 }
 
 // computeBoundExportABI does the flatten/resolve work finalizeBoundExport used
@@ -638,14 +658,6 @@ func computeBoundExportABI(fd binary.FuncDesc, resolve abi.Resolver) *boundExpor
 			continue
 		}
 		m.paramTypes[i] = pt
-		if typeContainsAsyncValueNested(pt, resolve, 0) {
-			// Phase 2 bind-time ceiling: a stream/future/error-context
-			// nested inside a composite param is refused loudly rather than
-			// silently passed through as a bare uint32 (see
-			// typeContainsAsyncValueNested's doc).
-			m.paramErrs[i] = fmt.Errorf("param %d: stream/future/error-context nested inside a composite type is not supported by this milestone", i)
-			continue
-		}
 		m.paramUsesMemory[i] = usesMemory(pt, resolve)
 		// Compile the per-param lower plan once (the spill decision's Flatten
 		// happens here, not per call). A compile error is recorded like a
@@ -701,10 +713,7 @@ func computeBoundExportABI(fd binary.FuncDesc, resolve abi.Resolver) *boundExpor
 			return m
 		}
 		m.resultType = rt
-		if typeContainsAsyncValueNested(rt, resolve, 0) {
-			m.resultErr = fmt.Errorf("result: stream/future/error-context nested inside a composite type is not supported by this milestone")
-			return m
-		}
+		m.resultNestedAsync = typeContainsAsyncValueNested(rt, resolve, 0)
 		m.resultUsesMemory = usesMemory(rt, resolve)
 		flatKinds, err := abi.Flatten(rt, resolve)
 		if err != nil {
@@ -743,69 +752,83 @@ const maxResourceWalkDepth = 64
 // any depth. Used to gate the per-call resolveArgHandles walk to args that
 // actually carry a resource handle.
 func typeContainsResource(t binary.TypeDesc, resolve abi.Resolver, depth int) bool {
+	return typeContainsHandle(t, resolve, depth, allHandles)
+}
+
+type handleKind uint8
+
+const (
+	allHandles handleKind = iota
+	ownedResource
+	borrowedResource
+)
+
+func typeContainsHandle(t binary.TypeDesc, resolve abi.Resolver, depth int, kind handleKind) bool {
 	if depth > maxResourceWalkDepth {
 		return false
 	}
 	switch d := t.(type) {
-	case binary.OwnDesc, binary.BorrowDesc:
-		return true
+	case binary.OwnDesc:
+		return kind != borrowedResource
+	case binary.BorrowDesc:
+		return kind != ownedResource
 	case binary.StreamDesc, binary.FutureDesc:
 		// Phase 2: a stream/future value needs the exact same per-arg
 		// handle-table translation resource own/borrow gets (see
 		// resolveArgHandlesDepth's StreamDesc/FutureDesc cases below) --
 		// reusing paramHasResource's existing gate/plumbing rather than
 		// adding a parallel bind-time flag array.
-		return true
+		return kind == allHandles
 	case binary.PrimitiveDesc:
-		return d.Prim == "error-context" // same reasoning, for error-context
+		return kind == allHandles && d.Prim == "error-context" // same reasoning, for error-context
+	case binary.MapDesc:
+		return typeRefContainsHandle(&d.Key, resolve, depth, kind) || typeRefContainsHandle(&d.Value, resolve, depth, kind)
 	case binary.ListDesc:
-		return typeRefContainsResource(&d.Element, resolve, depth)
+		return typeRefContainsHandle(&d.Element, resolve, depth, kind)
+	case binary.FixedLengthListDesc:
+		return typeRefContainsHandle(&d.Element, resolve, depth, kind)
 	case binary.OptionDesc:
-		return typeRefContainsResource(&d.Element, resolve, depth)
+		return typeRefContainsHandle(&d.Element, resolve, depth, kind)
 	case binary.RecordDesc:
 		for i := range d.Fields {
-			if typeRefContainsResource(&d.Fields[i].Type, resolve, depth) {
+			if typeRefContainsHandle(&d.Fields[i].Type, resolve, depth, kind) {
 				return true
 			}
 		}
 	case binary.TupleDesc:
 		for i := range d.Elements {
-			if typeRefContainsResource(&d.Elements[i], resolve, depth) {
+			if typeRefContainsHandle(&d.Elements[i], resolve, depth, kind) {
 				return true
 			}
 		}
 	case binary.VariantDesc:
 		for i := range d.Cases {
-			if d.Cases[i].Type != nil && typeRefContainsResource(d.Cases[i].Type, resolve, depth) {
+			if d.Cases[i].Type != nil && typeRefContainsHandle(d.Cases[i].Type, resolve, depth, kind) {
 				return true
 			}
 		}
 	case binary.ResultDesc:
-		if d.Ok != nil && typeRefContainsResource(d.Ok, resolve, depth) {
+		if d.Ok != nil && typeRefContainsHandle(d.Ok, resolve, depth, kind) {
 			return true
 		}
-		if d.Err != nil && typeRefContainsResource(d.Err, resolve, depth) {
+		if d.Err != nil && typeRefContainsHandle(d.Err, resolve, depth, kind) {
 			return true
 		}
 	}
 	return false
 }
 
-func typeRefContainsResource(ref *binary.TypeRef, resolve abi.Resolver, depth int) bool {
+func typeRefContainsHandle(ref *binary.TypeRef, resolve abi.Resolver, depth int, kind handleKind) bool {
 	t, err := resolveTypeRef(ref, resolve)
 	if err != nil {
 		return false
 	}
-	return typeContainsResource(t, resolve, depth+1)
+	return typeContainsHandle(t, resolve, depth+1, kind)
 }
 
-// typeContainsAsyncValueNested reports whether t contains a stream/future/
-// error-context type STRICTLY BELOW the top level -- the Phase 2 bind-time
-// ceiling (docs/component-model-async-phase2-design.md §2.2): the abi layer
-// lifts these as bare uint32 handles with no table transfer, which is
-// silently wrong once nested inside a record/list/variant/tuple/option/
-// result, so a bound export/import's param or result type may carry a
-// stream/future/error-context only at its own top level (depth == 0).
+// typeContainsAsyncValueNested reports whether a composite contains a stream,
+// future, or error-context. Async handles nested in aggregates must be walked
+// separately from the ABI layout, which represents each handle as an i32.
 func typeContainsAsyncValueNested(t binary.TypeDesc, resolve abi.Resolver, depth int) bool {
 	if depth > maxResourceWalkDepth {
 		return false
@@ -821,7 +844,11 @@ func typeContainsAsyncValueNested(t binary.TypeDesc, resolve abi.Resolver, depth
 		}
 	}
 	switch d := t.(type) {
+	case binary.MapDesc:
+		return typeRefContainsAsyncValueNested(&d.Key, resolve, depth) || typeRefContainsAsyncValueNested(&d.Value, resolve, depth)
 	case binary.ListDesc:
+		return typeRefContainsAsyncValueNested(&d.Element, resolve, depth)
+	case binary.FixedLengthListDesc:
 		return typeRefContainsAsyncValueNested(&d.Element, resolve, depth)
 	case binary.OptionDesc:
 		return typeRefContainsAsyncValueNested(&d.Element, resolve, depth)
@@ -870,13 +897,10 @@ func typeRefContainsAsyncValueNested(ref *binary.TypeRef, resolve abi.Resolver, 
 // resource; leaf and resource-free subtrees are returned unchanged. Own handles
 // use TakeOwn (ownership transfers to the guest), borrow handles use Rep.
 func (in *Instance) resolveArgHandles(v abi.Value, t binary.TypeDesc) (abi.Value, error) {
-	return in.resolveArgHandlesDepth(v, t, 0)
+	return walkHandleValue(v, t, in.resolve, in.resolveArgHandle, 0)
 }
 
-func (in *Instance) resolveArgHandlesDepth(v abi.Value, t binary.TypeDesc, depth int) (abi.Value, error) {
-	if depth > maxResourceWalkDepth {
-		return v, nil
-	}
+func (in *Instance) resolveArgHandle(v abi.Value, t binary.TypeDesc, _ int) (abi.Value, error) {
 	switch d := t.(type) {
 	case binary.OwnDesc:
 		// own<T> is ALWAYS a handle to the receiver -- it manages the resource's
@@ -899,7 +923,7 @@ func (in *Instance) resolveArgHandlesDepth(v abi.Value, t binary.TypeDesc, depth
 		if in.isGuestResource == nil || !in.isGuestResource(rt) {
 			return v, nil
 		}
-		return resolveHandleArg(in, in.resources, in.resCanon, t, v)
+		return resolveHandleArg(in, in.resources, in.resCanon, in.resolve, t, v)
 
 	case binary.StreamDesc:
 		// A stream<T> Call/CallAsync arg arrives as the *sharedStream
@@ -911,14 +935,14 @@ func (in *Instance) resolveArgHandlesDepth(v abi.Value, t binary.TypeDesc, depth
 		if !ok {
 			return nil, fmt.Errorf("stream arg: expected a *sharedStream (from NewStream or a transferred readable end), got %T", v)
 		}
-		return in.resources.addEntry(&streamEnd{side: sideReadable, state: copyIdle, shared: shared}), nil
+		return in.resources.addEntry(&streamEnd{side: sideReadable, state: copyIdle, shared: shared})
 
 	case binary.FutureDesc:
 		shared, ok := v.(*sharedFuture)
 		if !ok {
 			return nil, fmt.Errorf("future arg: expected a *sharedFuture (from NewFuture or a transferred readable end), got %T", v)
 		}
-		return in.resources.addEntry(&futureEnd{side: sideReadable, state: copyIdle, shared: shared}), nil
+		return in.resources.addEntry(&futureEnd{side: sideReadable, state: copyIdle, shared: shared})
 
 	case binary.PrimitiveDesc:
 		if d.Prim != "error-context" {
@@ -929,25 +953,73 @@ func (in *Instance) resolveArgHandlesDepth(v abi.Value, t binary.TypeDesc, depth
 		// (host-authored message: wrap it fresh).
 		switch ev := v.(type) {
 		case *errorContext:
-			return in.resources.addEntry(ev), nil
+			return in.resources.addEntry(ev)
 		case string:
-			return in.resources.addEntry(&errorContext{debugMessage: ev}), nil
+			return in.resources.addEntry(&errorContext{debugMessage: ev})
 		default:
 			return nil, fmt.Errorf("error-context arg: expected a *errorContext or string, got %T", v)
 		}
+
+	default:
+		return v, nil
+	}
+}
+
+// walkHandleValue maps ABI handles in a compound value, preserving callers'
+// original slices and the normal ABI representation of each container.
+func walkHandleValue(v abi.Value, t binary.TypeDesc, resolve abi.Resolver, leaf func(abi.Value, binary.TypeDesc, int) (abi.Value, error), depth int) (abi.Value, error) {
+	if depth > maxResourceWalkDepth {
+		return v, nil
+	}
+	switch d := t.(type) {
+	case binary.MapDesc:
+		entries, ok := v.([]abi.Value)
+		if !ok {
+			return v, nil
+		}
+		pair := binary.TupleDesc{Elements: []binary.TypeRef{d.Key, d.Value}}
+		out := make([]abi.Value, len(entries))
+		for i, entry := range entries {
+			mapped, err := walkHandleValue(entry, pair, resolve, leaf, depth)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = mapped
+		}
+		return out, nil
 
 	case binary.ListDesc:
 		list, ok := v.([]abi.Value)
 		if !ok {
 			return v, nil
 		}
-		et, err := resolveTypeRef(&d.Element, in.resolve)
+		et, err := resolveTypeRef(&d.Element, resolve)
 		if err != nil {
 			return nil, err
 		}
 		out := make([]abi.Value, len(list))
 		for i, e := range list {
-			if out[i], err = in.resolveArgHandlesDepth(e, et, depth+1); err != nil {
+			if out[i], err = walkHandleValue(e, et, resolve, leaf, depth+1); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+
+	case binary.FixedLengthListDesc:
+		list, ok := v.([]abi.Value)
+		if !ok {
+			return v, nil
+		}
+		if uint64(len(list)) != uint64(d.Length) {
+			return nil, fmt.Errorf("fixed-length list: expected %d elements, got %d", d.Length, len(list))
+		}
+		et, err := resolveTypeRef(&d.Element, resolve)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]abi.Value, len(list))
+		for i, e := range list {
+			if out[i], err = walkHandleValue(e, et, resolve, leaf, depth+1); err != nil {
 				return nil, err
 			}
 		}
@@ -964,11 +1036,11 @@ func (in *Instance) resolveArgHandlesDepth(v abi.Value, t binary.TypeDesc, depth
 			if i >= len(out) {
 				break
 			}
-			ft, err := resolveTypeRef(&d.Fields[i].Type, in.resolve)
+			ft, err := resolveTypeRef(&d.Fields[i].Type, resolve)
 			if err != nil {
 				return nil, err
 			}
-			if out[i], err = in.resolveArgHandlesDepth(out[i], ft, depth+1); err != nil {
+			if out[i], err = walkHandleValue(out[i], ft, resolve, leaf, depth+1); err != nil {
 				return nil, err
 			}
 		}
@@ -985,11 +1057,11 @@ func (in *Instance) resolveArgHandlesDepth(v abi.Value, t binary.TypeDesc, depth
 			if i >= len(out) {
 				break
 			}
-			et, err := resolveTypeRef(&d.Elements[i], in.resolve)
+			et, err := resolveTypeRef(&d.Elements[i], resolve)
 			if err != nil {
 				return nil, err
 			}
-			if out[i], err = in.resolveArgHandlesDepth(out[i], et, depth+1); err != nil {
+			if out[i], err = walkHandleValue(out[i], et, resolve, leaf, depth+1); err != nil {
 				return nil, err
 			}
 		}
@@ -999,22 +1071,22 @@ func (in *Instance) resolveArgHandlesDepth(v abi.Value, t binary.TypeDesc, depth
 		if v == nil {
 			return nil, nil
 		}
-		et, err := resolveTypeRef(&d.Element, in.resolve)
+		et, err := resolveTypeRef(&d.Element, resolve)
 		if err != nil {
 			return nil, err
 		}
-		return in.resolveArgHandlesDepth(v, et, depth+1)
+		return walkHandleValue(v, et, resolve, leaf, depth+1)
 
 	case binary.VariantDesc:
 		vv, ok := v.(abi.VariantValue)
 		if !ok || int(vv.Disc) >= len(d.Cases) || d.Cases[vv.Disc].Type == nil || vv.Payload == nil {
 			return v, nil
 		}
-		ct, err := resolveTypeRef(d.Cases[vv.Disc].Type, in.resolve)
+		ct, err := resolveTypeRef(d.Cases[vv.Disc].Type, resolve)
 		if err != nil {
 			return nil, err
 		}
-		p, err := in.resolveArgHandlesDepth(vv.Payload, ct, depth+1)
+		p, err := walkHandleValue(vv.Payload, ct, resolve, leaf, depth+1)
 		if err != nil {
 			return nil, err
 		}
@@ -1032,18 +1104,18 @@ func (in *Instance) resolveArgHandlesDepth(v abi.Value, t binary.TypeDesc, depth
 		if armRef == nil {
 			return v, nil
 		}
-		at, err := resolveTypeRef(armRef, in.resolve)
+		at, err := resolveTypeRef(armRef, resolve)
 		if err != nil {
 			return nil, err
 		}
-		p, err := in.resolveArgHandlesDepth(rv.Payload, at, depth+1)
+		p, err := walkHandleValue(rv.Payload, at, resolve, leaf, depth+1)
 		if err != nil {
 			return nil, err
 		}
 		return abi.ResultValue{IsErr: rv.IsErr, Payload: p}, nil
 
 	default:
-		return v, nil
+		return leaf(v, t, depth)
 	}
 }
 
@@ -1054,12 +1126,6 @@ func (in *Instance) resolveArgHandlesDepth(v abi.Value, t binary.TypeDesc, depth
 func finalizeBoundExport(be *boundExport, resolve abi.Resolver, abiCache *CompileCache, comp *binary.Component, funcIdx uint32) {
 	be.resolve = resolve
 	be.coreFn = be.mod.ExportedFunction(be.funcName)
-	if be.postReturnFuncName != "" {
-		be.postReturnFn = be.mod.ExportedFunction(be.postReturnFuncName)
-	}
-	if be.callbackFuncName != "" {
-		be.callbackFn = be.mod.ExportedFunction(be.callbackFuncName)
-	}
 	reallocName := be.reallocFuncName
 	if reallocName == "" {
 		reallocName = "cabi_realloc" // fallback stays be.mod-only by construction (no opt => no reallocMod)
@@ -1070,6 +1136,12 @@ func finalizeBoundExport(be *boundExport, resolve abi.Resolver, abiCache *Compil
 	}
 	be.reallocFn = rmod.ExportedFunction(reallocName)
 	be.reallocCall = coreReallocCall(be.reallocFn)
+	if be.reallocFn != nil {
+		be.reallocMemory = be.memory
+		if be.reallocMemory == nil {
+			be.reallocMemory = be.mod.Memory()
+		}
+	}
 	if be.coreFn != nil {
 		be.coreResultCount = len(be.coreFn.Definition().ResultTypes())
 	}
@@ -1098,6 +1170,7 @@ func finalizeBoundExport(be *boundExport, resolve abi.Resolver, abiCache *Compil
 
 	be.resultType, be.resultUsesMemory, be.resultFlatKinds, be.resultErr = m.resultType, m.resultUsesMemory, m.resultFlatKinds, m.resultErr
 	be.resultStep = m.resultStep
+	be.resultNestedAsync = m.resultNestedAsync
 }
 
 // Instantiate decodes componentBytes as a WebAssembly component, instantiates
@@ -1118,23 +1191,62 @@ func Instantiate(ctx context.Context, r wazy.Runtime, componentBytes []byte, opt
 	// the decode is ~40% of a cached instantiation's allocations. Without a
 	// cache, decode fresh exactly as before.
 	var comp *binary.Component
+	var linking *preparedLinking
 	var err error
 	if cfg.compileCache != nil {
-		comp, err = cfg.compileCache.getOrDecode(componentBytes)
+		comp, linking, err = cfg.compileCache.getOrDecode(componentBytes)
 	} else {
-		comp, err = binary.Decode(bytes.NewReader(componentBytes))
+		comp, err = binary.DecodeBytes(componentBytes)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("component/instance: decode component: %w", err)
 	}
-	if err := validateCanonicalStringEncodings(comp); err != nil {
+	var importNames []string
+	if linking != nil {
+		importNames = linking.importNames
+	}
+	cfg.applyInterfaceOptions(comp, importNames)
+	if cfg.registrationErr != nil {
+		return nil, cfg.registrationErr
+	}
+	if cfg.strictHostImports {
+		if err := validateStrictHostImports(comp, cfg); err != nil {
+			return nil, err
+		}
+	}
+	if err := validateHostCoreModules(comp, cfg); err != nil {
 		return nil, err
 	}
-	// Start definitions are decoded so tooling can inspect them, but execution
-	// is not implemented yet. Never instantiate while silently omitting their
-	// required side effects.
-	if comp.Start != nil {
-		return nil, fmt.Errorf("component/instance: component start sections are not supported")
+	var graph bool
+	if linking != nil {
+		if linking.validationErr != nil {
+			return nil, linking.validationErr
+		}
+		graph = linking.graph
+	} else {
+		if err := validateComponentLinking(comp); err != nil {
+			return nil, err
+		}
+		graph = needsGraphPath(comp) || needsImportPath(comp)
+	}
+
+	if graph {
+		// The graph engine handles every host-import shape the old
+		// instantiateWithImports did, and it instantiates internals anonymously
+		// so components compose on one Runtime without name collisions -- see
+		// instantiateGraph. instantiateComponent stays only for the trivial
+		// single-module, no-import, no-canon-lower case.
+		return instantiateGraph(ctx, r, comp, componentBytes, cfg)
+	}
+	return instantiateComponent(ctx, r, comp, componentBytes, cfg)
+}
+
+func validateComponentLinking(comp *binary.Component) error {
+	if err := validateCanonicalStringEncodings(comp); err != nil {
+		return err
+	}
+	if err := validateComponentStart(comp); err != nil {
+		return err
 	}
 	// A pure component-level well-formedness check (validate-no-async-abi-
 	// for-sync-type.wast): every canon's `async` option must agree with the
@@ -1145,33 +1257,43 @@ func Instantiate(ctx context.Context, r wazy.Runtime, componentBytes []byte, opt
 	// "f" (func $f)) (canon lower (func $f) async)` with no WithImport("f")
 	// registered at all must still fail with THIS text, not "only instance
 	// imports are supported".
-	if err := validateAsyncCanonOptsAgreeWithTypes(comp); err != nil {
-		return nil, err
-	}
-
-	if needsGraphPath(comp) || needsImportPath(comp) {
-		// The graph engine handles every host-import shape the old
-		// instantiateWithImports did, and it instantiates internals anonymously
-		// so components compose on one Runtime without name collisions -- see
-		// instantiateGraph. instantiateComponent stays only for the trivial
-		// single-module, no-import, no-canon-lower case.
-		return instantiateGraph(ctx, r, comp, componentBytes, cfg)
-	}
-	return instantiateComponent(ctx, r, comp, componentBytes)
+	return validateAsyncCanonOptsAgreeWithTypes(comp)
 }
 
 func validateCanonicalStringEncodings(comp *binary.Component) error {
 	for i, canon := range comp.Canons {
+		haveEncoding := false
 		for _, opt := range canon.Opts {
-			switch opt.Kind {
-			case 0x01:
-				return fmt.Errorf("component/instance: canon %d requests UTF-16 string encoding, which is not supported", i)
-			case 0x02:
-				return fmt.Errorf("component/instance: canon %d requests Latin-1+UTF-16 string encoding, which is not supported", i)
+			if opt.Kind <= 0x02 {
+				if haveEncoding {
+					return fmt.Errorf("component/instance: canon %d declares more than one string encoding", i)
+				}
+				haveEncoding = true
 			}
 		}
 	}
+	for _, child := range comp.NestedComponents {
+		if err := validateCanonicalStringEncodings(child); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func canonStringEncoding(canon binary.Canon) abi.StringEncoding {
+	for _, opt := range canon.Opts {
+		if opt.Kind <= 0x02 {
+			return abi.StringEncoding(opt.Kind)
+		}
+	}
+	return abi.UTF8
+}
+
+func defaultStringEncoding(encodings []abi.StringEncoding) abi.StringEncoding {
+	if len(encodings) == 0 {
+		return abi.UTF8
+	}
+	return encodings[0]
 }
 
 // needsGraphPath and needsImportPath together select the graph engine
@@ -1183,6 +1305,9 @@ func validateCanonicalStringEncodings(comp *binary.Component) error {
 // table (not just funcs), and a core func index space where canon-produced
 // funcs (lower, resource.*) and core-level func aliases interleave.
 func needsGraphPath(comp *binary.Component) bool {
+	if comp.Start != nil {
+		return true
+	}
 	for _, canon := range comp.Canons {
 		if canon.Kind != binary.CanonKindLift {
 			continue
@@ -1206,13 +1331,11 @@ func needsGraphPath(comp *binary.Component) bool {
 			}
 		}
 	}
-	// A top-level core alias of anything but a func (memory/table/global --
-	// CoreSort != 0x00) is beyond the trivial path, which handles only core
-	// func aliases; the graph engine wires these (coreMemSpace/coreTableSpace).
-	// A pure-compute cargo-component guest still aliases its own memory this
-	// way, so without this it would wrongly route to instantiateComponent.
+	// The trivial path handles only core function aliases. Use the graph
+	// for component-level aliases (including outer types) and for other
+	// core aliases, such as the memory of a cargo-component guest.
 	for _, al := range comp.Aliases {
-		if al.Sort == 0x00 && al.CoreSort != 0x00 {
+		if al.Sort != 0x00 || al.CoreSort != 0x00 {
 			return true
 		}
 	}
@@ -1277,7 +1400,7 @@ func needsImportPath(comp *binary.Component) bool {
 // out from Instantiate so tests can exercise every validation branch directly
 // against a hand-built binary.Component, without needing binary.Decode to
 // produce each specific (often hard-to-construct) shape from real wasm bytes.
-func instantiateComponent(ctx context.Context, r wazy.Runtime, comp *binary.Component, componentBytes []byte) (*Instance, error) {
+func instantiateComponent(ctx context.Context, r wazy.Runtime, comp *binary.Component, componentBytes []byte, cfg *config) (*Instance, error) {
 	if len(comp.Imports) > 0 {
 		return nil, fmt.Errorf("component/instance: component declares %d import(s); use the import-aware path", len(comp.Imports))
 	}
@@ -1308,23 +1431,30 @@ func instantiateComponent(ctx context.Context, r wazy.Runtime, comp *binary.Comp
 		return nil, err
 	}
 
-	core, err := r.InstantiateWithConfig(ctx, coreBytes, wazy.NewModuleConfig())
+	core, err := instantiateCoreModule(ctx, r, cfg, coreBytes, wazy.NewModuleConfig())
 	if err != nil {
 		return nil, fmt.Errorf("component/instance: instantiate embedded core module: %w", err)
 	}
+	var resources *handleTable
+	ready := false
+	defer func() {
+		if !ready {
+			if resources != nil {
+				_ = resources.close(ctx)
+			}
+			_ = core.Close(ctx)
+		}
+	}()
 
 	coreFuncIdx, err := buildCoreFuncIndexSpace(comp)
 	if err != nil {
-		core.Close(ctx) //nolint:errcheck // best-effort cleanup; the wiring error below is what matters
 		return nil, err
 	}
 	if err := validateCanons(comp, coreFuncIdx); err != nil {
-		core.Close(ctx) //nolint:errcheck
 		return nil, err
 	}
 	canonForExport, err := buildExportIndex(comp)
 	if err != nil {
-		core.Close(ctx) //nolint:errcheck
 		return nil, err
 	}
 
@@ -1334,11 +1464,11 @@ func instantiateComponent(ctx context.Context, r wazy.Runtime, comp *binary.Comp
 		canon := comp.Canons[canonIdx]
 		td, err := comp.ResolveType(canon.TypeIdx) // validated by validateCanons
 		if err != nil {
-			core.Close(ctx) //nolint:errcheck
 			return nil, fmt.Errorf("component/instance: export %q: resolve canon type %d: %w", name, canon.TypeIdx, err)
 		}
 		be := &boundExport{
 			mod:      core,
+			encoding: canonStringEncoding(canon),
 			funcName: coreFuncIdx[canon.CoreFuncIdx],
 			fd:       td.(binary.FuncDesc), // validated by validateCanons
 		}
@@ -1346,7 +1476,22 @@ func instantiateComponent(ctx context.Context, r wazy.Runtime, comp *binary.Comp
 		exports[name] = be
 	}
 
-	return &Instance{resolve: resolve, exports: exports, instanceExports: buildInstanceExportIndex(exports), closers: []api.Module{core}, resources: newHandleTable(), sched: &sched{}, mayEnter: true, mayLeave: true}, nil
+	// A direct core module has no host imports. Its resource hook can wait
+	// until the core has started and its exports have been validated.
+	resources = newHandleTable()
+	configureHostResources(cfg, resources)
+	ready = true
+	return &Instance{
+		resolve:         resolve,
+		exports:         exports,
+		instanceExports: buildInstanceExportIndex(exports),
+		closers:         []api.Module{core},
+		resources:       resources,
+		hostState:       cfg.hostState,
+		sched:           &sched{},
+		mayEnter:        true,
+		mayLeave:        true,
+	}, nil
 }
 
 // synthInstanceCounter numbers instantiations so each gets a globally-unique
@@ -1425,59 +1570,15 @@ func buildCoreFuncIndexSpace(comp *binary.Component) ([]string, error) {
 	return coreFuncIdx, nil
 }
 
-// validateAsyncCanonOptsAgreeWithTypes checks, for every canon lift (kind
-// 0x00) or lower (kind 0x01) in comp, that its `async` CanonOpt (kind 0x06)
-// implies the func type it lifts/lowers is itself declared `async func`
-// (binary.FuncDesc.Async) -- the spec's validate-no-async-abi-for-sync-
-// type.wast requirement, checked here (Instantiate, before either
-// instantiation path runs) since it is a pure structural property of the
-// component, independent of whether any host import is ever satisfied.
-//
-// One-directional: only "async option present, type not async" is rejected.
-// The reverse -- an async-typed func lifted/lowered with NO async option at
-// all (the "stackful" sync-opts shape every stackful conformance suite
-// exercises, e.g. an async-typed export whose canon lift has no async/
-// callback option) -- stays legal and is not touched by this check.
+// The decoder checks local signatures. Linking also resolves aliases that
+// refer to an instance's exports.
 func validateAsyncCanonOptsAgreeWithTypes(comp *binary.Component) error {
-	for i, cn := range comp.Canons {
-		if cn.Kind != 0x00 && cn.Kind != 0x01 {
-			continue
-		}
-		isAsync := false
-		for _, opt := range cn.Opts {
-			if opt.Kind == 0x06 {
-				isAsync = true
-				break
-			}
-		}
-		if !isAsync {
-			continue
-		}
-
-		var fd binary.FuncDesc
-		var resolved bool
-		switch cn.Kind {
-		case 0x00: // lift: canon.TypeIdx names the func type directly
-			td, err := comp.ResolveType(cn.TypeIdx)
-			if err != nil {
-				return fmt.Errorf("component/instance: canon[%d]: resolve async lift function type: %w", i, err)
-			}
-			var ok bool
-			fd, ok = td.(binary.FuncDesc)
-			if !ok {
-				return fmt.Errorf("component/instance: canon[%d]: async lift type is not a function", i)
-			}
-			resolved = true
-		case 0x01: // lower: canon.FuncIdx names a component-func-space entry
-			var err error
-			fd, err = resolveCanonLowerFuncDesc(comp, cn.FuncIdx, 0)
-			if err != nil {
-				return fmt.Errorf("component/instance: canon[%d]: resolve async lower function type: %w", i, err)
-			}
-			resolved = true
-		}
-		if resolved && !fd.Async {
-			return fmt.Errorf("component/instance: canon[%d]: the `async` canonical option requires an async function type", i)
+	resolve := func(index uint32) (binary.FuncDesc, error) {
+		return resolveCanonLowerFuncDesc(comp, index, 0)
+	}
+	for i, canon := range comp.Canons {
+		if err := comp.ValidateAsyncCanon(canon, resolve); err != nil {
+			return fmt.Errorf("component/instance: canon[%d]: %w", i, err)
 		}
 	}
 	return nil
@@ -1515,12 +1616,21 @@ func resolveCanonLowerFuncDesc(comp *binary.Component, idx uint32, depth int) (b
 		}
 		return resolveCanonLowerFuncDesc(comp, comp.Exports[e.Export].ExternIndex, depth+1)
 	case binary.ComponentFuncFromAlias:
+		if target, ok := comp.FunctionAliasTarget(idx); ok {
+			return resolveCanonLowerFuncDesc(comp, target, depth+1)
+		}
 		if int(e.Alias) >= len(comp.Aliases) {
 			return binary.FuncDesc{}, fmt.Errorf("function alias index %d is out of range", e.Alias)
 		}
 		al := comp.Aliases[e.Alias]
 		if al.Sort != 0x01 || al.TargetKind != 0x00 {
 			return binary.FuncDesc{}, fmt.Errorf("function alias has unsupported target %#x/%#x", al.Sort, al.TargetKind)
+		}
+		if uint64(al.InstanceIdx) < uint64(len(comp.ComponentInstanceSpace)) {
+			source := comp.ComponentInstanceSpace[al.InstanceIdx]
+			if source.Kind == binary.ComponentInstanceFromImport {
+				return resolveImportedFuncDesc(comp, source.Import, al.Name)
+			}
 		}
 		instIdx, ok := comp.ResolveComponentInstance(al.InstanceIdx)
 		if !ok || instIdx >= len(comp.Instances) {
@@ -1548,6 +1658,28 @@ func resolveCanonLowerFuncDesc(comp *binary.Component, idx uint32, depth int) (b
 	default:
 		return binary.FuncDesc{}, fmt.Errorf("unsupported component function source %d", e.Kind)
 	}
+}
+
+func resolveImportedFuncDesc(comp *binary.Component, importIndex uint32, name string) (binary.FuncDesc, error) {
+	if uint64(importIndex) >= uint64(len(comp.Imports)) {
+		return binary.FuncDesc{}, fmt.Errorf("instance import index %d is out of range", importIndex)
+	}
+	im := comp.Imports[importIndex]
+	td, err := comp.ResolveType(im.ExternIndex)
+	if err != nil {
+		return binary.FuncDesc{}, err
+	}
+	desc, ok := td.(binary.InstanceDesc)
+	if !ok {
+		return binary.FuncDesc{}, fmt.Errorf("import %q type is not an instance", im.Name)
+	}
+	ref := desc.Exports[name]
+	if ref.TypeIndex != nil && uint64(*ref.TypeIndex) < uint64(len(desc.Types)) {
+		if fd, ok := desc.Types[*ref.TypeIndex].(binary.FuncDesc); ok {
+			return fd, nil
+		}
+	}
+	return binary.FuncDesc{}, fmt.Errorf("import %q has no resolved function export %q", im.Name, name)
 }
 
 // validateCanons checks that every canon in a no-import component is a
@@ -1578,8 +1710,12 @@ func validateCanons(comp *binary.Component, coreFuncIdx []string) error {
 func buildExportIndex(comp *binary.Component) (map[string]int, error) {
 	canonForExport := make(map[string]int, len(comp.Exports))
 	for _, exp := range comp.Exports {
-		if exp.ExternType != 0x01 { // func
-			return nil, fmt.Errorf("component/instance: export %q has extern kind %s (%#x); only func exports are supported by this milestone", exp.Name, api.ExternTypeName(exp.ExternType), exp.ExternType)
+		switch exp.ExternType {
+		case 0x03: // type exports describe the public interface; they have no runtime binding.
+			continue
+		case 0x01: // func
+		default:
+			return nil, fmt.Errorf("component/instance: export %q has extern kind %s (%#x); only func and type exports are supported", exp.Name, api.ExternTypeName(exp.ExternType), exp.ExternType)
 		}
 		if int(exp.ExternIndex) >= len(comp.Canons) {
 			return nil, fmt.Errorf("component/instance: export %q references func index %d, out of range of the %d-entry component func index space", exp.Name, exp.ExternIndex, len(comp.Canons))
@@ -1600,6 +1736,45 @@ func (in *Instance) Call(ctx context.Context, exportName string, args ...abi.Val
 		return nil, fmt.Errorf("component/instance: export %q not found", exportName)
 	}
 	return in.invoke(ctx, be, exportName, args)
+}
+
+// Invoke calls a synchronous or asynchronous export and returns its result.
+// Use CallAsync to control when an asynchronous export resumes.
+func (in *Instance) Invoke(ctx context.Context, exportName string, args ...abi.Value) ([]abi.Value, error) {
+	be, ok := in.exports[exportName]
+	if !ok {
+		return nil, fmt.Errorf("component/instance: export %q not found", exportName)
+	}
+	return in.invokeBound(ctx, be, exportName, args)
+}
+
+// InvokeExport calls a synchronous or asynchronous member of an exported
+// instance and waits for its result. For a nested instance, join its names
+// with "#" in instanceName.
+func (in *Instance) InvokeExport(ctx context.Context, instanceName, memberName string, args ...abi.Value) ([]abi.Value, error) {
+	if entry, ok := in.instanceExports[instanceName][memberName]; ok {
+		return in.invokeBound(ctx, entry.be, entry.name, args)
+	}
+	return in.Invoke(ctx, instanceExportKey(instanceName, memberName), args...)
+}
+
+func (in *Instance) invokeBound(ctx context.Context, be *boundExport, exportName string, args []abi.Value) ([]abi.Value, error) {
+	if !be.asyncCallback && !be.stackful {
+		return in.invoke(ctx, be, exportName, args)
+	}
+	pending, err := in.callBoundAsync(ctx, be, exportName, nil, args)
+	if err != nil {
+		return nil, err
+	}
+	return awaitInvocation(ctx, pending)
+}
+
+func awaitInvocation(ctx context.Context, pending *PendingCall) ([]abi.Value, error) {
+	results, err := pending.Await(ctx)
+	if err != nil && ctx.Err() != nil {
+		_ = pending.Cancel(context.WithoutCancel(ctx))
+	}
+	return results, err
 }
 
 // CallExport invokes memberName inside the exported instance instanceName.
@@ -1678,6 +1853,13 @@ func buildInstanceExportIndex(exports map[string]*boundExport) map[string]map[st
 }
 
 func (in *Instance) invoke(ctx context.Context, be *boundExport, exportName string, args []abi.Value) ([]abi.Value, error) {
+	if be.host != nil && be.host.async {
+		pending, err := in.callBoundAsync(ctx, be, exportName, nil, args)
+		if err != nil {
+			return nil, err
+		}
+		return awaitInvocation(ctx, pending)
+	}
 	// A boundExport reached by re-exporting a nested instance's export
 	// through a func alias carries its own async home (be.home's doc) --
 	// dispatch the async paths against THAT Instance, not the caller's; the
@@ -1687,10 +1869,20 @@ func (in *Instance) invoke(ctx context.Context, be *boundExport, exportName stri
 	if be.home != nil {
 		target = be.home
 	}
-	if !syncCallContains(ctx, target) {
+	outermost := !syncCallContains(ctx, target)
+	if outermost {
 		target.syncCallMu.Lock()
 		defer target.syncCallMu.Unlock()
 		ctx = context.WithValue(ctx, syncCallContextKey{}, &syncCallContext{instance: target, parent: syncCallFrom(ctx)})
+	}
+	// A plain synchronous lift may barge into an instance whose exclusive task
+	// is parked. Carry that narrow scheduling capability through the resulting
+	// core callbacks so canonical builtins can reenter their already-owned Wago
+	// gate without generalizing same-invocation gate bypass to thread switches.
+	var tracked bool
+	ctx, tracked = target.sched.beginInvocationContext(ctx, !be.asyncCallback && !be.stackful && target.exclusiveHeld && target.mayEnter)
+	if tracked {
+		defer target.sched.endInvocation()
 	}
 	if be.asyncCallback {
 		return target.invokeAsyncCallback(ctx, be, exportName, args)
@@ -1713,6 +1905,9 @@ func (in *Instance) invoke(ctx context.Context, be *boundExport, exportName stri
 	fd := be.fd
 	if len(args) != len(fd.Params) {
 		return nil, fmt.Errorf("component/instance: export %q takes %d parameter(s), got %d", exportName, len(fd.Params), len(args))
+	}
+	if be.host != nil {
+		return be.host.invoke(ctx, target, exportName, args)
 	}
 
 	// be.coreFn/flattenErr etc. were resolved/computed once at bind time
@@ -1807,24 +2002,24 @@ func markGuestResultTrap(err error) error {
 // memory, discriminants, Unicode scalars, and handles, because guest code has
 // already run by then and those are canonical-ABI traps.
 func (in *Instance) invokeEntered(ctx context.Context, be *boundExport, exportName string, args []abi.Value) ([]abi.Value, error) {
-	if in.syncTaskNeeded {
+	if in.syncTaskNeeded || in.mayBlockSync {
+		// Potentially blocking copies also need to identify a synchronous
+		// caller when their peer is absent.
 		// The reference's canon_lift constructs a Task for EVERY call,
 		// including a not-opts.async_ sync lift (definitions.py:2144-2202);
 		// current_task() always resolves (:315-316). Install/restore around
-		// the whole body (before lowerParams: a guest cabi_realloc invoked
-		// during lowering may legally call context.get) so a nested
-		// guest->guest sync call on this same Instance
+		// the whole body so a nested guest->guest sync call on this same Instance
 		// (invokeEntered -> delegatingHostImport.fn -> invoke ->
 		// invokeEntered) still resolves the innermost task, and the caller's
 		// task is restored on return -- including through the two poisoning
 		// error returns below, via defer.
-		t := &task{inst: in, be: be, state: taskStarted, syncImplicit: true}
+		t := &task{inst: in, be: be, state: taskStarted, syncImplicit: true, ctx: api.ResumableContext(ctx)}
 		prevActive, prevBase := in.activeTask, in.syncBase
 		in.activeTask, in.syncBase = t, t
 		defer func() { in.activeTask, in.syncBase = prevActive, prevBase }()
 	}
-	mem, memAvailable := memoryBytesOf(be.mod)
-	realloc := cachedReallocOf(ctx, be)
+	mem, memAvailable := be.memoryBytes()
+	realloc := in.cachedReallocOf(ctx, be)
 
 	// coreArgsPtr's buffer, like stack below, is pure scratch local to this
 	// call (lowerParams only ever appends into it; nothing downstream of
@@ -1845,7 +2040,7 @@ func (in *Instance) invokeEntered(ctx context.Context, be *boundExport, exportNa
 	*coreArgsPtr = coreArgs
 	if len(coreArgs) != len(be.coreParamsWant) {
 		putCoreValueSlice(coreArgsPtr)
-		return nil, fmt.Errorf("component/instance: export %q: parameter list flattens to %d core value(s) but the core signature expects %d; whole-parameter-list spilling to memory is not supported by this milestone", exportName, len(coreArgs), len(be.coreParamsWant))
+		return nil, fmt.Errorf("component/instance: export %q: lowering the parameters produced %d core value(s), but the canonical signature requires %d", exportName, len(coreArgs), len(be.coreParamsWant))
 	}
 
 	// stack is pure scratch: it only exists to hand coreArgs' bits to
@@ -1873,7 +2068,8 @@ func (in *Instance) invokeEntered(ctx context.Context, be *boundExport, exportNa
 	}
 	putCoreValueSlice(coreArgsPtr) // coreArgs' bits are now copied into stack; done with it
 
-	if err := callCoreWithStack(ctx, be.coreFn, stack); err != nil {
+	callCtx := in.sched.parkedReentryContext(ctx, be.coreFn)
+	if err := callCoreWithStack(callCtx, be.coreFn, stack); err != nil {
 		putUint64Slice(stackPtr)
 		in.poisoned.Store(true) // guest code actually ran and trapped -- see this func's doc
 		err = wrapUnreachableTrap(err)
@@ -1887,7 +2083,7 @@ func (in *Instance) invokeEntered(ctx context.Context, be *boundExport, exportNa
 	// call, which replaces the backing array -- and the old one may already
 	// have gone back to the buffer pool, so lifting through the pre-call
 	// slice can read a buffer that now belongs to a different module.
-	mem, memAvailable = memoryBytesOf(be.mod)
+	mem, memAvailable = be.memoryBytes()
 	results, err := in.liftResult(be, rawResults, mem, memAvailable, exportName)
 	if err != nil {
 		putUint64Slice(stackPtr)
@@ -1902,14 +2098,10 @@ func (in *Instance) invokeEntered(ctx context.Context, be *boundExport, exportNa
 	// returned string's bytes), so the guest can safely free/reuse that
 	// memory. Per definitions.py's canon_lift, it is called with the same
 	// flat core values the lift produced.
-	if be.postReturnFuncName != "" {
-		if be.postReturnFn == nil {
-			putUint64Slice(stackPtr)
-			return nil, fmt.Errorf("component/instance: export %q: post-return core func %q not found", exportName, be.postReturnFuncName)
-		}
+	if be.postReturnFn != nil {
 		// post-return takes the same flat results as params; CallWithStack lets
 		// it reuse rawResults' own buffer (the guest reads params, writes none).
-		if err := callCoreWithStack(ctx, be.postReturnFn, rawResults); err != nil {
+		if err := in.callPostReturn(ctx, be.postReturnFn, rawResults); err != nil {
 			putUint64Slice(stackPtr)
 			in.poisoned.Store(true) // guest code actually ran and trapped -- see this func's doc
 			return nil, fmt.Errorf("component/instance: export %q: post-return %q: %w", exportName, be.postReturnFuncName, err)
@@ -1918,6 +2110,13 @@ func (in *Instance) invokeEntered(ctx context.Context, be *boundExport, exportNa
 
 	putUint64Slice(stackPtr)
 	return results, nil
+}
+
+func (in *Instance) callPostReturn(ctx context.Context, fn api.Function, stack []uint64) error {
+	previous := in.mayLeave
+	in.mayLeave = false
+	defer func() { in.mayLeave = previous }()
+	return callCoreWithStack(ctx, fn, stack)
 }
 
 // callCoreWithStack converts an error panic raised by a Component Model host
@@ -1958,6 +2157,7 @@ func callCoreWithStack(ctx context.Context, fn api.Function, stack []uint64) (er
 // old var coreArgs []abi.CoreValue starting point.
 func (in *Instance) lowerParams(be *boundExport, args []abi.Value, mem []byte, memAvailable bool, realloc abi.Realloc, exportName string, dst []abi.CoreValue) ([]abi.CoreValue, error) {
 	coreArgs := dst
+	realloc.Encoding = be.encoding
 	var err error
 
 	// Whole-parameter-list spill: the core func takes a single pointer to the
@@ -2065,17 +2265,17 @@ func (in *Instance) liftResult(be *boundExport, rawResults []uint64, mem []byte,
 		if len(rawResults) != 1 {
 			return nil, fmt.Errorf("component/instance: export %q: core func returned %d value(s) for a spilled (pointer) result, expected 1", exportName, len(rawResults))
 		}
-		val, err := abi.Load(mem, uint32(rawResults[0]), rt, in.resolve)
+		val, err := be.encoding.Load(mem, uint32(rawResults[0]), rt, in.resolve)
 		if err != nil {
 			return nil, markGuestResultTrap(fmt.Errorf("component/instance: export %q result: load spilled result: %w", exportName, err))
 		}
-		if err := in.validateLiftedStreamFutureResult(rt, val, exportName); err != nil {
+		if err := in.validateExportResultHandles(be, val, exportName); err != nil {
 			return nil, err
 		}
 		return []abi.Value{val}, nil
 	}
 	if len(flatKinds) != len(be.coreResultsWant) {
-		return nil, fmt.Errorf("component/instance: export %q result flattens to %d core value(s), exceeding the flat-result limit (core signature returns %d value(s), a spilled memory pointer); spilled results are not supported by this milestone", exportName, len(flatKinds), len(be.coreResultsWant))
+		return nil, fmt.Errorf("component/instance: export %q lifting the result requires %d flat core value(s), but the canonical signature declares %d", exportName, len(flatKinds), len(be.coreResultsWant))
 	}
 	if len(rawResults) != len(flatKinds) {
 		return nil, fmt.Errorf("component/instance: export %q: core func returned %d value(s), expected %d", exportName, len(rawResults), len(flatKinds))
@@ -2096,32 +2296,59 @@ func (in *Instance) liftResult(be *boundExport, rawResults []uint64, mem []byte,
 	// coreResults[0] (no Flatten re-check, no iterator); an aggregate that still
 	// fits the flat-result limit keeps the tree-walk. (The spilled result above
 	// stays a direct Load -- resultStep would only call the same Load.)
-	val, err := be.resultStep.Lift(coreResults, mem)
+	val, err := be.resultStep.LiftEncoded(coreResults, mem, be.encoding)
 	putCoreValueSlice(coreResultsPtr)
 	if err != nil {
 		return nil, markGuestResultTrap(fmt.Errorf("component/instance: export %q result: lift: %w", exportName, err))
 	}
-	if err := in.validateLiftedStreamFutureResult(rt, val, exportName); err != nil {
+	if err := in.validateExportResultHandles(be, val, exportName); err != nil {
 		return nil, err
 	}
 	return []abi.Value{val}, nil
 }
 
-// validateLiftedStreamFutureResult applies lift_async_value's trap_if(state
-// != IDLE)/trap_if(in_waitable_set()) checks (definitions.py ~1519) to a
-// top-level export's RESULT when its declared type is a bare stream<T>/
-// future<T> -- the one crossing liftResult's generic flat/spilled lift paths
-// above don't otherwise validate (they treat StreamDesc/FutureDesc exactly
-// like OwnDesc/BorrowDesc: an opaque i32, per abi.liftFlatImpl). Unlike
-// takeReadableStreamEnd/takeReadableFutureEnd (used for the arg-crossing and
-// guest<->guest delegated-result paths, composition.go/host_import.go, where
-// ownership of the table slot genuinely transfers to the other side), this
-// does NOT remove the handle from the guest's own table -- matching wazy's
-// existing convention for a top-level own<T> result (also left in the table,
-// for the host to manage explicitly via DropResource/ResourceRep-style
-// accessors) rather than the reference's unconditional handles.remove(i).
-func (in *Instance) validateLiftedStreamFutureResult(rt binary.TypeDesc, val abi.Value, exportName string) error {
+// validateExportResultHandles verifies lifted async handles without transferring
+// ownership. Keeping the slots live lets the host take them explicitly or the
+// composition layer transfer them to a guest caller.
+func (in *Instance) validateExportResultHandles(be *boundExport, value abi.Value, exportName string) error {
+	if !be.resultNestedAsync {
+		return in.validateLiftedHandleResult(be.resultType, value, exportName)
+	}
+	seen := make(map[uint32]struct{})
+	_, err := walkHandleValue(value, be.resultType, be.resolve, func(value abi.Value, desc binary.TypeDesc, _ int) (abi.Value, error) {
+		switch d := desc.(type) {
+		case binary.StreamDesc, binary.FutureDesc:
+			if h, ok := value.(uint32); ok {
+				if _, duplicate := seen[h]; duplicate {
+					return nil, markGuestResultTrap(fmt.Errorf("component/instance: export %q result: async handle %d appears more than once", exportName, h))
+				}
+				seen[h] = struct{}{}
+			}
+		case binary.PrimitiveDesc:
+			if d.Prim != "error-context" {
+				return value, nil
+			}
+		default:
+			return value, nil
+		}
+		return value, in.validateLiftedHandleResult(desc, value, exportName)
+	}, 0)
+	return err
+}
+
+// validateLiftedHandleResult checks the instance table when the result is a
+// bare resource, stream or future. Keep the handle live for the caller's
+// DropResource or stream and future operations.
+func (in *Instance) validateLiftedHandleResult(rt binary.TypeDesc, val abi.Value, exportName string) error {
 	switch d := rt.(type) {
+	case binary.OwnDesc:
+		h, ok := val.(uint32)
+		if !ok {
+			return markGuestResultTrap(fmt.Errorf("component/instance: export %q result: expected an own resource handle, got %T", exportName, val))
+		}
+		if err := in.resources.checkOwnTransfer(in.canonTag(d.ResourceType), h); err != nil {
+			return markGuestResultTrap(fmt.Errorf("component/instance: export %q result: %w", exportName, err))
+		}
 	case binary.StreamDesc:
 		h, ok := val.(uint32)
 		if !ok {
@@ -2135,7 +2362,7 @@ func (in *Instance) validateLiftedStreamFutureResult(rt binary.TypeDesc, val abi
 			}
 			elemDesc = ed
 		}
-		if _, err := peekReadableStreamEnd(in, in.resources, elemDesc, h); err != nil {
+		if _, err := peekReadableStreamEnd(in, in.resources, in.resolve, elemDesc, h); err != nil {
 			return markGuestResultTrap(fmt.Errorf("component/instance: export %q result: %w", exportName, err))
 		}
 	case binary.FutureDesc:
@@ -2151,8 +2378,14 @@ func (in *Instance) validateLiftedStreamFutureResult(rt binary.TypeDesc, val abi
 			}
 			elemDesc = ed
 		}
-		if _, err := peekReadableFutureEnd(in, in.resources, elemDesc, h); err != nil {
+		if _, err := peekReadableFutureEnd(in, in.resources, in.resolve, elemDesc, h); err != nil {
 			return markGuestResultTrap(fmt.Errorf("component/instance: export %q result: %w", exportName, err))
+		}
+	case binary.PrimitiveDesc:
+		if d.Prim == "error-context" {
+			if _, err := resolveHandleArg(in, in.resources, nil, in.resolve, rt, val); err != nil {
+				return markGuestResultTrap(fmt.Errorf("component/instance: export %q result: %w", exportName, err))
+			}
 		}
 	}
 	return nil
@@ -2184,12 +2417,27 @@ func (in *Instance) DropResource(ctx context.Context, iface, resourceName string
 // order of instantiation). It does not close the Runtime passed to
 // Instantiate, which the caller owns.
 func (in *Instance) Close(ctx context.Context) error {
+	var p *PendingCall
+	if in.sched != nil {
+		in.sched.callMu.Lock()
+		in.sched.closing = true
+		p = in.sched.pending.Load()
+		in.sched.callMu.Unlock()
+	}
 	in.amu.Lock()
-	p := in.pending
+	if p == nil {
+		p = in.pending
+	}
 	in.amu.Unlock()
 	if p != nil {
 		if err := p.Cancel(ctx); err != nil {
 			return err
+		}
+		if p.in != in {
+			// Done may be published before the driver has finished reaping
+			// the nested task's native frames.
+			p.in.syncCallMu.Lock()
+			p.in.syncCallMu.Unlock()
 		}
 	}
 	in.syncCallMu.Lock()
@@ -2223,6 +2471,11 @@ func (in *Instance) Close(ctx context.Context) error {
 		}
 	}
 	for i := len(in.closers) - 1; i >= 0; i-- {
+		if err := api.WaitModuleInstance(ctx, in.closers[i]); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	for i := len(in.closers) - 1; i >= 0; i-- {
 		if err := in.closers[i].Close(ctx); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -2232,17 +2485,24 @@ func (in *Instance) Close(ctx context.Context) error {
 			firstErr = err
 		}
 	}
+	if in.ownedCompileCache != nil {
+		if err := in.ownedCompileCache.Close(ctx); err != nil {
+			firstErr = errors.Join(firstErr, err)
+		}
+	}
 	return firstErr
 }
 
-// memoryBytesOf returns a read/write view of mod's linear memory, if it has
-// one. It uses Memory() (not ExportedMemory) so that a guest module which
-// imports rather than exports its memory is still handled.
-//
-// wazy's Module.Memory() returns a typed-nil *MemoryInstance (a non-nil
-// api.Memory whose Size()/Read() panic) when the module has no memory, so the
-// nil-interface check alone is not enough; the recover degrades that panic to
-// the same "no memory" result.
+// memoryBytes returns a fresh view because guest code may grow the memory.
+func (be *boundExport) memoryBytes() ([]byte, bool) {
+	if be.memory != nil {
+		return be.memory.Bytes()
+	}
+	return memoryBytesOf(be.mod)
+}
+
+// memoryBytesOf returns a read/write view of the module's default memory.
+// Memory includes imported memory and does not require a core export.
 func memoryBytesOf(mod api.Module) (buf []byte, ok bool) {
 	defer func() {
 		if recover() != nil {
@@ -2253,26 +2513,26 @@ func memoryBytesOf(mod api.Module) (buf []byte, ok bool) {
 	if m == nil {
 		return nil, false
 	}
-	buf, ok = m.Read(0, m.Size())
-	if !ok {
-		return nil, false
-	}
-	return buf, true
+	return m.Bytes()
 }
 
 // reallocOf returns the abi.Realloc backed by mod's "cabi_realloc" export, or
 // one that fails loudly (Call == nil) if mod doesn't export it.
 func reallocOf(ctx context.Context, mod api.Module) abi.Realloc {
-	return abi.Realloc{Ctx: ctx, Call: coreReallocCall(mod.ExportedFunction("cabi_realloc"))}
+	return reallocOfFunc(ctx, mod, mod.ExportedFunction("cabi_realloc"))
 }
 
 // cachedReallocOf is reallocOf's boundExport-caching counterpart: the ctx-free
 // Call func is built ONCE at bind time (be.reallocCall, see finalizeBoundExport)
-// so this per-invoke construction is a stack struct literal -- no closure
-// allocation on the hot lowering path. A nil be.reallocCall (module exports no
-// cabi_realloc) makes Realloc.grow fail loud, matching reallocOf.
-func cachedReallocOf(ctx context.Context, be *boundExport) abi.Realloc {
-	return abi.Realloc{Ctx: ctx, Call: be.reallocCall}
+// so the default per-invoke construction is a stack struct literal. Where
+// Canonical ABI task builtins are present, calls into the allocator have
+// their own context slots.
+func (in *Instance) cachedReallocOf(ctx context.Context, be *boundExport) abi.Realloc {
+	realloc := abi.Realloc{Ctx: ctx, Call: be.reallocCall, Memory: be.reallocMemory}
+	if in.syncTaskNeeded {
+		return in.isolateRealloc(realloc)
+	}
+	return realloc
 }
 
 // coreReallocCall wraps an already-resolved cabi_realloc api.Function as the
@@ -2308,8 +2568,12 @@ func (e guestCallError) Unwrap() error { return e.err }
 // exact realloc func to call (e.g. buildHostWrapper, via a canon lower's own
 // "realloc" CanonOpt). Unlike the guest-export path it builds the Call closure
 // per use, which is fine off the guest-call hot path.
-func reallocOfFunc(ctx context.Context, fn api.Function) abi.Realloc {
-	return abi.Realloc{Ctx: ctx, Call: coreReallocCall(fn)}
+func reallocOfFunc(ctx context.Context, mod api.Module, fn api.Function) abi.Realloc {
+	alloc := abi.Realloc{Ctx: ctx, Call: coreReallocCall(fn)}
+	if mod != nil && fn != nil {
+		alloc.Memory = mod.Memory()
+	}
+	return alloc
 }
 
 // funcResultTypeRefs normalizes FuncResults (unnamed-or-named) into a slice of
@@ -2332,8 +2596,14 @@ func resolveTypeRef(ref *binary.TypeRef, resolve abi.Resolver) (binary.TypeDesc,
 	if ref.Primitive != "" {
 		return binary.PrimitiveDesc{Prim: ref.Primitive}, nil
 	}
+	if ref.Definition != nil {
+		return *ref.Definition, nil
+	}
 	if ref.TypeIndex == nil {
 		return nil, fmt.Errorf("type reference has neither a primitive name nor a type index")
+	}
+	if resolve == nil {
+		return nil, fmt.Errorf("type index %d has no resolver", *ref.TypeIndex)
 	}
 	t := resolve(*ref.TypeIndex)
 	if t == nil {
@@ -2349,8 +2619,11 @@ func usesMemory(t binary.TypeDesc, resolve abi.Resolver) bool {
 	switch d := t.(type) {
 	case binary.PrimitiveDesc:
 		return d.Prim == "string"
-	case binary.ListDesc:
+	case binary.ListDesc, binary.MapDesc:
 		return true
+	case binary.FixedLengthListDesc:
+		et, err := resolveTypeRef(&d.Element, resolve)
+		return err == nil && usesMemory(et, resolve)
 	case binary.RecordDesc:
 		for _, f := range d.Fields {
 			if ft, err := resolveTypeRef(&f.Type, resolve); err == nil && usesMemory(ft, resolve) {

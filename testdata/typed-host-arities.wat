@@ -1,0 +1,15 @@
+(component
+  (import "now" (func $now (result u64)))
+  (import "flush" (func $flush async))
+  (import "adjust" (func $adjust async (param "bytes" (list u8)) (param "offset" s16) (result s16)))
+  (import "write" (func $write (param "channel" u32) (param "bytes" (list u8))))
+  (core func $host-now (canon lower (func $now)))
+  (core module $clock
+    (func $read (import "host" "now") (result i64))
+    (func (export "now") (result i64) call $read))
+  (core instance $host (export "now" (func $host-now)))
+  (core instance $clock (instantiate $clock (with "host" (instance $host))))
+  (func (export "now") (result u64) (canon lift (core func $clock "now")))
+  (export "flush" (func $flush))
+  (export "adjust" (func $adjust))
+  (export "write" (func $write)))

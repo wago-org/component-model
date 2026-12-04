@@ -172,16 +172,20 @@ func CompileLift(t binary.TypeDesc, resolve Resolver) (LiftStep, error) {
 // the scalar and spilled paths. coreResults holds the guest's flat results
 // (already kind-tagged by liftResult); mem is the guest linear memory.
 func (s *LiftStep) Lift(coreResults []CoreValue, mem []byte) (Value, error) {
+	return s.LiftEncoded(coreResults, mem, UTF8)
+}
+
+func (s *LiftStep) LiftEncoded(coreResults []CoreValue, mem []byte, encoding StringEncoding) (Value, error) {
 	switch s.kind {
 	case liftPrimitive:
-		return liftScalarPrimitive(coreResults[0], s.prim)
+		return LiftScalarPrimitive(coreResults[0], s.prim)
 	case liftHandle:
 		return coreResults[0].AsI32(), nil
 	case liftSpilled:
-		return Load(mem, coreResults[0].AsI32(), s.t, s.resolve)
+		return encoding.Load(mem, coreResults[0].AsI32(), s.t, s.resolve)
 	default: // liftFlatAgg
 		vi := getCoreValueIter(coreResults)
-		val, err := liftFlatImpl(vi, s.t, s.resolve, mem)
+		val, err := encoding.liftFlatImpl(vi, s.t, s.resolve, mem)
 		putCoreValueIter(vi)
 		return val, err
 	}

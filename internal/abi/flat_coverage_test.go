@@ -518,13 +518,23 @@ func TestLiftFlatFlags(t *testing.T) {
 				Names: []string{"a", "b", "c"},
 			},
 		},
+		{
+			name:   "flags discard unused bits",
+			values: []CoreValue{NewCoreValueI32(0xfffffff9)},
+			typeDesc: binary.FlagsDesc{
+				Names: []string{"a", "b", "c"},
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := LiftFlat(tt.values, tt.typeDesc, resolve, mem)
+			got, err := LiftFlat(tt.values, tt.typeDesc, resolve, mem)
 			if err != nil {
 				t.Fatalf("LiftFlat failed: %v", err)
+			}
+			if tt.name == "flags discard unused bits" && got != uint32(1) {
+				t.Fatalf("LiftFlat = %#x, want 0x1", got)
 			}
 		})
 	}

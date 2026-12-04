@@ -2,6 +2,8 @@ package binary
 
 import (
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/wago-org/component-model/internal/leb128"
 )
@@ -75,26 +77,106 @@ func readLabel(buf []byte, off int) (string, int, error) {
 		return "", off, ErrTruncatedBinary
 	}
 	end := off + int(length)
-	s := string(buf[off:end])
-	return s, end, nil
+	if !utf8.Valid(buf[off:end]) {
+		return "", off, fmt.Errorf("name is not valid UTF-8")
+	}
+	return string(buf[off:end]), end, nil
 }
 
-// readExternName consumes an import/export name: a 0x00/0x01 kind byte, a
-// length, and the UTF-8 bytes. 0x02 (name + attributes) is not yet handled.
 func readExternName(buf []byte, off int) (string, int, error) {
+	name, _, next, err := readNameAttributes(buf, off)
+	return name, next, err
+}
+
+func readNameAttributes(buf []byte, off int) (string, NameAttributes, int, error) {
+	var attrs NameAttributes
 	if off >= len(buf) {
-		return "", off, ErrTruncatedBinary
+		return "", attrs, off, ErrTruncatedBinary
 	}
 	kind := buf[off]
-	off++
-	switch kind {
-	case 0x00, 0x01:
-		return readLabel(buf, off)
-	case 0x02:
-		return "", off, fmt.Errorf("unsupported (M1): extern name with attributes (0x02)")
-	default:
-		return "", off, fmt.Errorf("extern name: invalid kind byte %#x", kind)
+	if kind > 0x02 {
+		return "", attrs, off + 1, fmt.Errorf("extern name: invalid kind byte %#x", kind)
 	}
+	name, off, err := readLabel(buf, off+1)
+	if err != nil {
+		return name, attrs, off, err
+	}
+	if !validExternName(name) {
+		return "", attrs, off, fmt.Errorf("%q is not a valid extern name", name)
+	}
+	if kind != 0x02 {
+		return name, attrs, off, nil
+	}
+	count, off, err := readBoundedVecCount(buf, off, 2)
+	if err != nil {
+		return "", attrs, off, fmt.Errorf("extern name attributes: %w", err)
+	}
+	if count > 3 {
+		return "", attrs, off, fmt.Errorf("extern name attributes: too many attributes")
+	}
+	var seen uint8
+	for range count {
+		if off >= len(buf) {
+			return "", attrs, off, ErrTruncatedBinary
+		}
+		tag := buf[off]
+		if tag > 2 || seen&(1<<tag) != 0 {
+			return "", attrs, off, fmt.Errorf("extern name attributes: unknown or repeated tag %#x", tag)
+		}
+		seen |= 1 << tag
+		var value string
+		value, off, err = readLabel(buf, off+1)
+		if err != nil {
+			return "", attrs, off, fmt.Errorf("extern name attribute %#x: %w", tag, err)
+		}
+		switch tag {
+		case 0:
+			if value == "" {
+				return "", attrs, off, fmt.Errorf("implements annotation is not a valid name")
+			}
+			if !validInterfaceName(value) {
+				return "", attrs, off, fmt.Errorf("implements annotation %q must be an interface", value)
+			}
+			attrs.Implements = value
+		case 1:
+			if value == "" || strings.IndexFunc(value, func(r rune) bool {
+				return !(r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' ||
+					r >= 'a' && r <= 'z' || r == '.' || r == '+' || r == '-')
+			}) >= 0 {
+				return "", attrs, off, fmt.Errorf("invalid version suffix %q", value)
+			}
+			attrs.VersionSuffix = value
+		case 2:
+			attrs.ExternalID = &value
+		}
+	}
+	return name, attrs, off, nil
+}
+
+func validateNameAttributes(name string, attrs NameAttributes, sort byte) error {
+	if strings.HasPrefix(name, "[") && sort != 0x01 {
+		return fmt.Errorf("annotated name %q requires a function", name)
+	}
+	if attrs.Implements != "" {
+		if sort != 0x05 {
+			return fmt.Errorf("only instances can have an implements annotation")
+		}
+		if !isLabel(name) {
+			return fmt.Errorf("name %q is not valid with implements", name)
+		}
+	}
+	iface := name
+	if attrs.Implements != "" {
+		iface = attrs.Implements
+	}
+	_, version, versioned := strings.Cut(iface, "@")
+	if attrs.VersionSuffix != "" && (sort != 0x05 || !versioned) {
+		return fmt.Errorf("version suffix requires an instance with a versioned interface name")
+	}
+	if versioned && !validInterfaceSuffix(version, attrs.VersionSuffix) {
+		return fmt.Errorf("interface %q has invalid version suffix %q", iface, attrs.VersionSuffix)
+	}
+	return nil
 }
 
 // readExterndesc consumes an externdesc (used by import/export/instance/
@@ -110,9 +192,8 @@ func readExternName(buf []byte, off int) (string, int, error) {
 // Import.ExternIndex) to resolve a top-level func import's declared type
 // (e.g. checking its Async bit against a canon lower's async option -- see
 // validateAsyncOptAgreesWithType). hasIdx is false for a `sub` type bound
-// (0x01, an opaque resource) and for component/instance sorts (0x04/0x05,
-// whose own typeidx no caller currently needs; decode it yourself if that
-// changes).
+// (0x01, an opaque resource). Component and instance sorts also carry
+// their own type index.
 func readExterndesc(buf []byte, off int) (sort byte, idx uint32, hasIdx bool, _ int, err error) {
 	if off >= len(buf) {
 		return 0, 0, false, off, ErrTruncatedBinary
@@ -125,11 +206,12 @@ func readExterndesc(buf []byte, off int) (sort byte, idx uint32, hasIdx bool, _ 
 			return sort, 0, false, off, fmt.Errorf("externdesc: expected core module type prefix 0x11")
 		}
 		off++
-		_, n, e := leb128.LoadUint32(buf[off:])
+		coreTypeIdx, n, e := leb128.LoadUint32(buf[off:])
 		if e != nil {
 			return sort, 0, false, off, e
 		}
 		off += int(n)
+		return sort, coreTypeIdx, true, off, nil
 	case 0x01: // func: typeidx
 		fIdx, n, e := leb128.LoadUint32(buf[off:])
 		if e != nil {
@@ -138,29 +220,33 @@ func readExterndesc(buf []byte, off int) (sort byte, idx uint32, hasIdx bool, _ 
 		off += int(n)
 		return sort, fIdx, true, off, nil
 	case 0x04, 0x05: // component, instance: typeidx
-		_, n, e := leb128.LoadUint32(buf[off:])
+		typeIdx, n, e := leb128.LoadUint32(buf[off:])
 		if e != nil {
 			return sort, 0, false, off, e
 		}
-		off += int(n)
+		return sort, typeIdx, true, off + int(n), nil
 	case 0x03: // type bound: 0x00 typeidx (eq) | 0x01 (sub)
 		if off >= len(buf) {
 			return sort, 0, false, off, ErrTruncatedBinary
 		}
 		bound := buf[off]
 		off++
-		if bound == 0x00 {
+		switch bound {
+		case 0x00:
 			eqIdx, n, e := leb128.LoadUint32(buf[off:])
 			if e != nil {
 				return sort, 0, false, off, e
 			}
 			off += int(n)
 			return sort, eqIdx, true, off, nil
+		case 0x01:
+			return sort, 0, false, off, nil
+		default:
+			return sort, 0, false, off, fmt.Errorf("invalid type bound %#x", bound)
 		}
 	default:
 		return sort, 0, false, off, fmt.Errorf("unsupported (M1): externdesc sort %#x", sort)
 	}
-	return sort, 0, false, off, nil
 }
 
 // readSort consumes a sort byte; the core sort (0x00) carries one extra
@@ -218,33 +304,117 @@ func readAlias(buf []byte, off int) (int, error) {
 }
 
 // readComponentDecl consumes one componentdecl (0x03 import, else instancedecl).
-func readComponentDecl(buf []byte, off int) (int, error) {
+func readComponentDecl(buf []byte, off int, imports, exports *externNameSet) (int, error) {
+	return readComponentDeclScoped(buf, off, imports, exports, nil)
+}
+
+func readComponentDeclScoped(buf []byte, off int, imports, exports *externNameSet, scope *coreTypeScope) (int, error) {
+	return readComponentDeclScopes(buf, off, imports, exports, scope, nil)
+}
+
+func readComponentDeclScopes(buf []byte, off int, imports, exports *externNameSet, scope *coreTypeScope, typeScope *componentTypeScope) (int, error) {
 	if off >= len(buf) {
 		return off, ErrTruncatedBinary
 	}
 	if buf[off] == 0x03 { // import decl
 		off++
-		_, off2, err := readExternName(buf, off)
+		name, attrs, off2, err := readNameAttributes(buf, off)
 		if err != nil {
 			return off2, err
 		}
-		_, _, _, off2, err = readExterndesc(buf, off2)
+		sort, idx, hasIdx, off2, err := readExterndesc(buf, off2)
+		if err == nil {
+			err = validateNameAttributes(name, attrs, sort)
+		}
+		if err == nil && sort == 0x00 && scope != nil {
+			err = scope.validateModuleType(idx)
+		}
+		if err == nil && hasIdx && typeScope != nil {
+			err = typeScope.validateExtern(sort, idx, true)
+		}
+		if err == nil && sort == 0x01 && typeScope != nil {
+			err = typeScope.validateResourceFunction(name, idx, true)
+		}
+		if err == nil && imports != nil {
+			err = imports.add("import", name)
+		}
+		if err == nil && typeScope != nil && sort == 0x03 {
+			var desc TypeDesc
+			identity := ^uint32(0)
+			if hasIdx {
+				desc = typeScope.resolve(idx)
+				identity = typeScope.identity(idx)
+			} else {
+				desc = ResourceDesc{Rep: TypeRef{Primitive: "s32"}}
+			}
+			if hasIdx {
+				err = typeScope.recordVisibilityError(typeScope.validateVisibilityType(idx, true, make(map[uint32]struct{})))
+				if err != nil {
+					return off2, err
+				}
+			}
+			local := typeScope.appendType(desc, identity)
+			if hasIdx {
+				typeScope.recordAliasedResource(local, typeScope.resourceTypeDepth(idx, make(map[uint32]bool)))
+			}
+			typeScope.markVisible(local, true)
+			if _, resource := desc.(ResourceDesc); resource {
+				typeScope.nameResource(name, local, true)
+			}
+		}
 		return off2, err
 	}
-	return readInstanceDeclDesc(buf, off)
+	return readInstanceDeclScopes(buf, off, nil, exports, scope, typeScope)
 }
 
 // readComponenttype consumes vec(componentdecl) (the 0x41 tag already read).
 func readComponenttype(buf []byte, off int) (int, error) {
+	return readComponenttypeScoped(buf, off, nil, nil)
+}
+
+func readComponenttypeScoped(buf []byte, off int, outerCoreTypes []CoreTypeKind, outerCoreModules []*CoreModuleType) (int, error) {
+	return readComponenttypeScopes(buf, off, outerCoreTypes, outerCoreModules, nil)
+}
+
+func readComponenttypeScopes(buf []byte, off int, outerCoreTypes []CoreTypeKind, outerCoreModules []*CoreModuleType, outerTypes []TypeDesc) (int, error) {
+	return readComponenttypeTypeScope(buf, off, outerCoreTypes, outerCoreModules, &componentTypeScope{types: outerTypes})
+}
+
+func readComponenttypeTypeScope(buf []byte, off int, outerCoreTypes []CoreTypeKind, outerCoreModules []*CoreModuleType, parent *componentTypeScope) (int, error) {
+	_, off, err := readComponenttypeDescTypeScope(buf, off, outerCoreTypes, outerCoreModules, parent)
+	return off, err
+}
+
+func readComponenttypeDescTypeScope(buf []byte, off int, outerCoreTypes []CoreTypeKind, outerCoreModules []*CoreModuleType, parent *componentTypeScope) (ComponentDesc, int, error) {
 	count, next, err := readBoundedVecCount(buf, off, 1)
 	if err != nil {
-		return off, err
+		return ComponentDesc{}, off, err
 	}
 	off = next
+	var imports, exports externNameSet
+	scope := coreTypeScope{outer: outerCoreTypes, outerModules: outerCoreModules}
+	typeScope := nestedTypeScope(parent)
+	desc := ComponentDesc{Exports: make(map[string]byte), ResourceExports: make(map[string]uint32)}
 	for i := range count {
-		if off, err = readComponentDecl(buf, off); err != nil {
-			return off, fmt.Errorf("componentdecl[%d]: %w", i, err)
+		declStart := off
+		if off, err = readComponentDeclScopes(buf, off, &imports, &exports, &scope, &typeScope); err != nil {
+			return ComponentDesc{}, off, fmt.Errorf("componentdecl[%d]: %w", i, err)
+		}
+		if buf[declStart] == 0x04 {
+			name, _, next, nameErr := readNameAttributes(buf, declStart+1)
+			if nameErr == nil {
+				sort, _, _, _, sortErr := readExterndesc(buf, next)
+				if sortErr == nil {
+					desc.Exports[name] = sort
+				}
+			}
 		}
 	}
-	return off, nil
+	desc.resourceDepth = max(0, typeScope.resourceDepth-1)
+	for identity, names := range typeScope.exportResources {
+		for name := range names {
+			desc.ResourceExports[name] = identity
+		}
+	}
+	return desc, off, nil
 }

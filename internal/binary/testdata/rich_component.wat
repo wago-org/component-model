@@ -7,7 +7,10 @@
   (type $shape (variant (case "circle" f64) (case "empty")))
   (type $flags (flags "a" "b" "c"))
   (import "test:pkg/api" (instance $api
-    (export "make" (func (param "c" $color) (param "p" $point) (result $res)))
+    (export "color" (type $color-public (eq $color)))
+    (export "point" (type $point-public (eq $point)))
+    (export "res" (type $res-public (eq $res)))
+    (export "make" (func (param "c" $color-public) (param "p" $point-public) (result $res-public)))
   ))
   (core module $m (func (export "run")))
   (core instance $ci (instantiate $m))

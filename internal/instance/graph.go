@@ -14,14 +14,6 @@ import (
 	expctxkeys "github.com/wago-org/component-model/internal/engine/expctxkeys"
 )
 
-// graphEmptyImportKey is the stable resolver key the graph rewrites a guest's
-// empty import module name to (the decoder rejects an empty name outright). It
-// is per-COMPONENT-constant, not per-instantiation: the ImportResolver maps it
-// to this instance's anon target, so the rewritten bytes stay identical across
-// instantiations and keep hitting the compile cache. It is never registered as
-// a global module name (the anon target is anonymous), so it cannot collide.
-const graphEmptyImportKey = "wazy:component/empty-import"
-
 // This file implements the general multi-core-module instantiation graph
 // engine: a component with more than one embedded core module (binary.Decode
 // gives this away as len(comp.CoreModules) > 1 -- see needsGraphPath in
@@ -103,28 +95,86 @@ const graphEmptyImportKey = "wazy:component/empty-import"
 
 // coreFuncSig is a core-level (i32/i64/f32/f64) function signature,
 // discovered from a real embedded core module's own import declaration --
-// see discoverNeededFuncTypes.
+// see compileGraphModules.
 type coreFuncSig struct {
 	params  []api.ValueType
 	results []api.ValueType
 }
 
-// instantiateGraph is the general multi-core-module instantiation graph
-// engine -- see this file's package doc for the algorithm.
-func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Component, componentBytes []byte, cfg *config) (*Instance, error) {
+// instantiateGraph links the core modules, instantiates nested components,
+// then binds exports that may refer to either set of instances.
+func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Component, componentBytes []byte, cfg *config) (result *Instance, err error) {
+	if cfg.compileCache == nil {
+		cache := NewCompileCache()
+		cfg.compileCache = cache
+		defer func() {
+			if result != nil {
+				result.ownedCompileCache = cache
+			} else if closeErr := cache.Close(context.WithoutCancel(ctx)); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}()
+	}
+	var graph graphCore
+	defer graph.endInstantiation()
+	if err := instantiateGraphCore(ctx, r, comp, componentBytes, cfg, &graph); err != nil {
+		return nil, err
+	}
+	children := newNestedInstances(graph.childPlan)
+	if len(children.indices) == 0 && graph.advanceCore == nil {
+		return bindGraphExports(ctx, comp, cfg, &graph, nil, nil)
+	}
+	return linkNestedGraph(ctx, r, &graphFrame{comp: comp, cfg: cfg, core: graph, children: children})
+}
+
+type graphCore struct {
+	instance        *Instance
+	values          []abi.Value
+	inlineTaken     map[uint32]bool
+	componentFunc   func(uint32) (bool, int, aliasTarget, error)
+	coreFuncTarget  func(int) (api.Module, string, error)
+	liftMemory      func(int) (api.Memory, error)
+	resolve         abi.Resolver
+	fail            func(error) error
+	closers         *[]api.Module
+	advanceCore     func(*graphCore, int) error
+	nextCore        int
+	destructors     map[uint32]func() api.Function
+	coreModuleCount int
+	wasiCalls       []string
+	childPlan       nestedInstancePlan
+}
+
+func (g *graphCore) endInstantiation() {
+	if g.instance != nil {
+		g.instance.sched.instantiating = false
+	}
+}
+
+func instantiateGraphCore(ctx context.Context, r wazy.Runtime, comp *binary.Component, componentBytes []byte, cfg *config, graph *graphCore) error {
+	if err := validateComponentStart(comp); err != nil {
+		return err
+	}
+	if err := validateHostResourceEquality(comp, cfg); err != nil {
+		return err
+	}
+	values, valueErr := instantiateValues(comp, cfg)
+	if valueErr != nil {
+		return valueErr
+	}
 	for _, im := range comp.Imports {
 		// Type imports (extern sort 0x03) carry no runtime obligation -- they
 		// are type-equality constraints (e.g. cargo-component re-imports a
 		// world's `use`d types: `import "point" (type (eq N))`), resolved from
 		// the component's own type space, with nothing for the host to provide.
-		// The instance-index space (importInterfaceName, host_import.go) already
+		// The instance-index space (importedInterface, host_import.go) already
 		// counts only 0x05 imports, so skipping these here keeps indexing intact.
-		if im.ExternType == 0x03 {
+		if im.ExternType == 0x03 || im.ExternType == 0x02 {
 			continue
 		}
 		// A top-level func import (0x01) -- a nested component parameterized by a
 		// func, satisfied by a `(with "x" (func ...))` instantiate-arg wired into
-		// cfg.imports (see instantiateNestedInstances), keyed by the import name.
+		// cfg.imports (see linkNestedGraph), keyed by the import name.
 		// Only allowed when actually provided; an unsatisfied func import is still
 		// rejected (a top-level component importing a func wazy can't supply).
 		if im.ExternType == 0x01 {
@@ -132,8 +182,25 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 				continue
 			}
 		}
+		if im.ExternType == 0x00 {
+			module, ok := cfg.hostCoreModule(im, "")
+			if !ok {
+				return fmt.Errorf("component/instance: no host core module registered for %q", im.Name)
+			}
+			if required, known := comp.CoreModuleType(im.ExternIndex); known {
+				if err := binary.ValidateCoreModuleBytes(module, required); err != nil {
+					return fmt.Errorf("component/instance: host core module %q: %w", im.Name, err)
+				}
+			}
+			continue
+		}
+		if im.ExternType == 0x04 {
+			if value, ok := cfg.componentImports[im.Name]; ok && value.definition != nil {
+				continue
+			}
+		}
 		if im.ExternType != 0x05 { // instance
-			return nil, fmt.Errorf("component/instance: import %q has extern kind %s (%#x); only instance imports are supported", im.Name, api.ExternTypeName(im.ExternType), im.ExternType)
+			return fmt.Errorf("component/instance: import %q has extern kind %s (%#x); only instance imports are supported", im.Name, api.ExternTypeName(im.ExternType), im.ExternType)
 		}
 	}
 	// A hand-built (non-decoded) Component with aliases/canons never had its
@@ -144,7 +211,7 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 	// aliases and re-exports a type), and the graph path never does a
 	// CoreFuncSpace lookup for it.
 	if !comp.Decoded && (len(comp.Aliases) > 0 || len(comp.Canons) > 0) {
-		return nil, fmt.Errorf("component/instance: the graph engine requires a component decoded via binary.Decode (hand-built binary.Component values with aliases/canons are not supported by this path)")
+		return fmt.Errorf("component/instance: the graph engine requires a component decoded via binary.Decode (hand-built binary.Component values with aliases/canons are not supported by this path)")
 	}
 
 	resolve := typeResolver(comp)
@@ -156,9 +223,9 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 	// reconstruction ignored func imports and export-created entries, so a
 	// component whose func exports interleave with its lifts (standard
 	// cargo-component/wit-bindgen output) bound every export to the wrong lift.
-	var componentFunc func(idx uint32) (isLift bool, liftCanonIdx int, at aliasTarget, err error)
-	componentFunc = func(idx uint32) (isLift bool, liftCanonIdx int, at aliasTarget, err error) {
-		if int(idx) >= len(comp.ComponentFuncSpace) {
+	componentFunc := func(idx uint32) (isLift bool, liftCanonIdx int, at aliasTarget, err error) {
+		idx = comp.LocalFunctionOrigin(idx)
+		if uint64(idx) >= uint64(len(comp.ComponentFuncSpace)) {
 			return false, 0, aliasTarget{}, fmt.Errorf("component func index %d out of range of the %d-entry component func index space", idx, len(comp.ComponentFuncSpace))
 		}
 		e := comp.ComponentFuncSpace[idx]
@@ -172,18 +239,16 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 			}
 			return false, 0, aliasTarget{instIdx: al.InstanceIdx, name: al.Name}, nil
 		case binary.ComponentFuncFromExport:
-			// A func export aliases the func it exports; resolve through to it
-			// (that func -- typically a lift -- appears earlier, so no cycle).
-			return componentFunc(comp.Exports[e.Export].ExternIndex)
+			return false, 0, aliasTarget{}, fmt.Errorf("component func index %d has an invalid export alias", idx)
 		default: // ComponentFuncFromImport
 			return false, 0, aliasTarget{}, fmt.Errorf("component func index %d names an imported func; component-level func imports are not supported", idx)
 		}
 	}
 
-	// Core memory, table and global index spaces: no canon ever produces any
-	// of the three, so filtering Aliases in the slice's own order is already
+	// Core memory, table, global and tag index spaces: no canon ever produces any
+	// of the four, so filtering Aliases in the slice's own order is already
 	// correct.
-	var coreMemSpace, coreTableSpace, coreGlobalSpace []aliasTarget
+	var coreMemSpace, coreTableSpace, coreGlobalSpace, coreTagSpace []aliasTarget
 	for _, al := range comp.Aliases {
 		if al.Sort != 0x00 || al.TargetKind != 0x01 {
 			continue
@@ -195,6 +260,8 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 			coreTableSpace = append(coreTableSpace, aliasTarget{instIdx: al.InstanceIdx, name: al.Name})
 		case 0x03: // global
 			coreGlobalSpace = append(coreGlobalSpace, aliasTarget{instIdx: al.InstanceIdx, name: al.Name})
+		case 0x04: // tag
+			coreTagSpace = append(coreTagSpace, aliasTarget{instIdx: al.InstanceIdx, name: al.Name})
 		}
 	}
 
@@ -230,49 +297,26 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 		}
 	}
 
-	// wit-component's wasip2 CLI adapter groups its shared indirect-call
-	// table under the empty-string "with" name -- see importrewrite.go. Find
-	// it (there is at most one per component). It gets a STABLE resolver key,
-	// not a per-instantiation name: the guest's empty import is rewritten to
-	// this constant (the decoder rejects an empty import module name), and the
-	// ImportResolver maps it to the anon instance. Stable => the rewritten
-	// guest bytes are identical every instantiation, so the compile cache still
-	// hits (unlike a per-instance name, which would bypass it), and nothing is
-	// registered under it globally (the module is anonymous).
-	emptyNameTarget := ""
-	for _, names := range refNames {
-		for _, n := range names {
-			if n == "" {
-				emptyNameTarget = graphEmptyImportKey
-			}
+	buildPlan := func() (*graphPlan, error) {
+		neededTypes, modules, err := compileGraphModules(ctx, r, comp, componentBytes, cfg)
+		if err != nil {
+			return nil, err
 		}
+		return &graphPlan{neededTypes: neededTypes, modules: modules, children: planNestedInstances(comp), importGroups: planImportGroups(comp)}, nil
 	}
-
-	// Import-discovery + the empty-name rewrite are pure over the immutable
-	// component, so cache them per component when a CompileCache is present;
-	// otherwise compute once for this instantiation. Either way the main loop
-	// below reuses rewrittenCore instead of re-slicing/re-rewriting.
-	var neededTypes map[string]map[string]coreFuncSig
-	var rewrittenCore [][]byte
+	var plan *graphPlan
 	var err error
-	if cfg.compileCache != nil {
-		var plan *graphPlan
-		plan, err = cfg.compileCache.graphPlanFor(comp, func() (*graphPlan, error) {
-			nt, rw, derr := discoverNeededFuncTypes(r, comp, componentBytes, emptyNameTarget)
-			if derr != nil {
-				return nil, derr
-			}
-			return &graphPlan{neededTypes: nt, rewritten: rw}, nil
-		})
-		if err == nil {
-			neededTypes, rewrittenCore = plan.neededTypes, plan.rewritten
-		}
+	if len(cfg.coreModules) == 0 && graphPlanUsesLocalModules(comp) {
+		plan, err = cfg.compileCache.graphPlanFor(comp, buildPlan)
 	} else {
-		neededTypes, rewrittenCore, err = discoverNeededFuncTypes(r, comp, componentBytes, emptyNameTarget)
+		// Imports and captured aliases can resolve differently for the same
+		// component definition. Their compiled code is still cached by bytes.
+		plan, err = buildPlan()
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
+	neededTypes, childPlan := plan.neededTypes, plan.children
 
 	resources := newHandleTable()
 	// in is allocated NOW (instead of built as a struct literal at the end
@@ -288,23 +332,22 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 	sh := cfg.sharedSched
 	if sh == nil { // this instantiation is its own composition-tree root
 		sh = &sched{}
-		cfg.sharedSched = sh // propagated to every subCfg by instantiateNestedInstances below
+		cfg.sharedSched = sh // propagated to every subCfg by nestedGraphConfig
 	}
-	in := &Instance{resolve: resolve, resources: resources, mayEnter: true, mayLeave: true, sched: sh}
+	in := &Instance{
+		resolve: resolve, resources: resources, mayEnter: true, mayLeave: true, sched: sh,
+		streamFutureLayouts: &plan.streamFutureLayouts,
+		resCanon:            func(idx uint32) uint32 { return resourceTag(comp, cfg, idx) },
+		resourceOrigin:      cfg.resourceOrigin,
+		hostResourceConfig:  cfg,
+		hostState:           cfg.hostState,
+	}
 	// A composed sub-instance inherits the destructors for the resources it
 	// imports from a sibling, keyed by the table tag its own resource.drop uses.
 	for tag, resolve := range cfg.importedResDtors {
 		resources.registerDtor(tag, resourceDtor(resolve))
 	}
-	// Host-provided resources: the embedder's Go destructor runs when the guest
-	// drops an own<R> of a host resource.
-	for tag, fn := range cfg.hostResDtors {
-		resources.registerHostDtor(tag, fn)
-	}
-	// Give the table the WIT names behind the tags, so a handle error names
-	// the resource the guest asked for instead of an internal number.
-	resources.setResourceNames(cfg.resourceTags)
-	runResourceHooks(cfg, resources)
+	configureHostResources(cfg, resources)
 	instMods := make(map[int]api.Module, len(comp.CoreInstances))
 	var closers []api.Module
 	closeAll := func() {
@@ -312,23 +355,24 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 			api.CloseModuleInstance(ctx, closers[i]) //nolint:errcheck // best-effort cleanup on an error path
 		}
 		for i := len(closers) - 1; i >= 0; i-- {
+			api.WaitModuleInstance(ctx, closers[i]) //nolint:errcheck // best-effort cleanup on an error path
+		}
+		for i := len(closers) - 1; i >= 0; i-- {
 			closers[i].Close(ctx) //nolint:errcheck // best-effort cleanup on an error path
 		}
 	}
-	fail := func(err error) (*Instance, error) {
+	fail := func(err error) error {
 		// Initializers can acquire host resources before graph construction
 		// fails. Drain those resources before closing their core modules, just
 		// as Instance.Close does, even when the caller canceled setup.
 		closeErr := resources.close(context.WithoutCancel(ctx))
 		closeAll()
 		if closeErr != nil {
-			return nil, errors.Join(err, closeErr)
+			return errors.Join(err, closeErr)
 		}
-		return nil, err
+		return err
 	}
 
-	var coreModuleCount int
-	var wasiCalls []string
 	privateHostModCount := 0
 	nextPrivateName := func() string {
 		privateHostModCount++
@@ -392,7 +436,17 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 			if err != nil {
 				return nil, "", fmt.Errorf("core func index %d: shim: %w", cfi, err)
 			}
-			shim, err := r.InstantiateWithConfig(ctx, shimBytes, wazy.NewModuleConfig().WithName("").WithStartFunctions())
+			// A nested component inherits its parent's private import resolver.
+			// That resolver intentionally knows nothing about this just-created
+			// host module and shadows the runtime's global-name fallback. Resolve
+			// the shim's sole private import explicitly by object identity.
+			shimCtx := api.WithImportResolver(ctx, func(moduleName string) api.Module {
+				if moduleName == privName {
+					return hostMod
+				}
+				return nil
+			})
+			shim, err := r.InstantiateWithConfig(shimCtx, shimBytes, wazy.NewModuleConfig().WithName("").WithPassthroughImports().WithStartFunctions())
 			if err != nil {
 				return nil, "", fmt.Errorf("core func index %d: instantiate canon shim: %w", cfi, err)
 			}
@@ -417,7 +471,19 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 		if !ok {
 			return nil, fmt.Errorf("core memory index %d targets core instance %d, which was not instantiated", idx, at.instIdx)
 		}
-		return mod, nil
+		memory := mod.ExportedMemory(at.name)
+		if memory == nil {
+			return nil, fmt.Errorf("core instance %q has no exported memory %q", mod.Name(), at.name)
+		}
+		return canonMemoryModule{Module: mod, memory: memory}, nil
+	}
+
+	liftMemory := func(idx int) (api.Memory, error) {
+		mod, err := coreMemTarget(idx)
+		if err != nil {
+			return nil, err
+		}
+		return mod.Memory(), nil
 	}
 
 	// coreTableTarget is coreFuncTarget's counterpart for the core TABLE index
@@ -453,7 +519,7 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 	//     passthrough shim names its alias sources by it. This is the only
 	//     key a shim ever uses, so a shim can never be handed the wrong
 	//     source instance.
-	//   - the consumer-declared "with" name (or the empty-import key, or a
+	//   - the consumer-declared "with" name (or a
 	//     synthesized core%d), kept as the graph-wide FALLBACK for a core
 	//     module import that its own instantiate-args do not name. Names are
 	//     NOT unique across a real component (see refNames), so this map is
@@ -495,306 +561,391 @@ func instantiateGraph(ctx context.Context, r wazy.Runtime, comp *binary.Componen
 		resources.registerDtor(tag, resourceDtor(resolve))
 	}
 
-	// sched.instantiating brackets exactly the window in which THIS
-	// component's core modules are instantiated -- including any core wasm
-	// `start` section, which the underlying engine runs synchronously as
-	// part of instantiateCoreModule below (docs/component-model-async-
-	// stackful-design.md §4.3). A sync-lowered call from a start function to
-	// an async lift must trap eagerly, before the callee's core code ever
-	// runs; the flag lives on the shared *sched (one per composition tree)
-	// so a sibling nested component's already-instantiated async export
-	// sees it too. Recursing into a NESTED component's own instantiateGraph
-	// call (instantiateNestedInstances, below) brackets ITS OWN core-
-	// instance loop the same way, so this is correctly scoped per component
-	// even though sched.instantiating is one shared bool: core-instance
-	// loops across the tree run strictly sequentially, never concurrently.
-	sh.instantiating = true
-	defer func() { sh.instantiating = false }()
-	for k, ci := range comp.CoreInstances {
-		// groupNames are the consumer-declared "with" names this instance is
-		// passed under -- the module names a real core module spells its
-		// imports of this group with, hence the neededTypes lookup keys. key
-		// is the first of them (or a synthesized core%d when nothing
-		// references this instance), used for the legacy graph-wide resolver
-		// registration and for diagnostics; identity is coreInstanceKey(k).
-		groupNames := groupNamesForGraph(refNames[uint32(k)], emptyNameTarget)
-		key := moduleKeyForGraph(k, groupNames)
-
-		switch ci.Kind {
-		case 0x00: // instantiate a real embedded core module
-			if int(ci.ModuleIdx) >= len(comp.CoreModules) {
-				return fail(fmt.Errorf("component/instance: core instance %d references core module %d, out of range of %d modules", k, ci.ModuleIdx, len(comp.CoreModules)))
-			}
-			// rewrittenCore[ci.ModuleIdx] already holds this module's bytes after
-			// coreModuleBytes + the (stable) empty-import-name rewrite, computed
-			// once in discovery above (and cached per component). Reusing it drops
-			// the per-instantiation re-slice + re-rewrite. Stable bytes => the
-			// compile cache still hits.
-			coreBytes := rewrittenCore[ci.ModuleIdx]
-			// This instantiation's OWN import environment. Per Binary.md, a
-			// two-level core import is resolved by looking the first name up
-			// "in the named list of core:instantiatearg" of THIS
-			// instantiation -- the args are local bindings, not entries in a
-			// component-wide namespace. Resolving them through the graph-wide
-			// map instead is wrong whenever one name is reused for different
-			// source instances (componentize-py passes ten different
-			// instances as "env") or one instance is bound under several
-			// names. The graph resolver stays as the fallback for a name the
-			// args don't cover.
-			//
-			// Every arg is validated here regardless; a local resolver is
-			// only built when at least one arg actually disagrees with what
-			// the graph-wide map would hand back, so a component with no
-			// name reuse (every fixture in this package, and every
-			// single-library wit-component guest) keeps the pre-existing,
-			// allocation-free path.
-			argCtx := instCtx
-			needLocal := false
-			for _, arg := range ci.Args {
-				src, ok := instMods[int(arg.InstanceIdx)]
-				if !ok {
-					return fail(fmt.Errorf("component/instance: core module %d instantiate arg %q references core instance %d, which was not instantiated", ci.ModuleIdx, arg.Name, arg.InstanceIdx))
-				}
-				if graphResolver(argImportName(arg.Name, emptyNameTarget)) != src {
-					needLocal = true
-				}
-			}
-			if needLocal {
-				args := ci.Args
-				argCtx = api.WithImportResolver(ctx, func(name string) api.Module {
-					for _, arg := range args {
-						if argImportName(arg.Name, emptyNameTarget) == name {
-							return instMods[int(arg.InstanceIdx)]
-						}
-					}
-					return graphResolver(name)
-				})
-			}
-			// WithName("") makes the module anonymous (not registered in the
-			// global name map -- see store_module_list.go's registerModule); its
-			// imports resolve through argCtx's resolver, and other modules
-			// import it by its key, not a global name. WithStartFunctions()
-			// clears wazy's default "run _start on instantiate": an embedded
-			// core module's own _start is invoked later by another module once
-			// the graph is wired (see shim.go), not eagerly here.
-			mod, err := instantiateCoreModule(argCtx, r, cfg, coreBytes, wazy.NewModuleConfig().WithName("").WithStartFunctions())
-			if err != nil {
-				return fail(fmt.Errorf("component/instance: instantiate core module %d (key %q): %w", ci.ModuleIdx, key, err))
-			}
-			instMods[k] = mod
-			keyToInst[coreInstanceKey(k)] = mod
-			keyToInst[key] = mod
-			closers = append(closers, mod)
-			coreModuleCount++
-
-		case 0x01: // inline exports: a passthrough shim regrouping earlier items
-			items := make([]shimItem, 0, len(ci.Exports))
-			// Every canon-produced func in THIS group is packed into ONE shared
-			// host module (built once, below) rather than a module per canon.
-			// canonItemIdx[j] is the items[] slot of the j-th collected canon def,
-			// wired to the merged module's "f<j>" export after it is built.
-			var canonDefs []hostFuncDef
-			var canonItemIdx []int
-			for _, e := range ci.Exports {
-				// Intercept an in-range canon func entry: compute its host func
-				// now, defer the module build so the whole group shares one module.
-				if e.Sort == 0x00 && int(e.CoreSortIdx) < len(comp.CoreFuncSpace) &&
-					comp.CoreFuncSpace[e.CoreSortIdx].Kind == binary.CoreFuncFromCanon {
-					centry := comp.CoreFuncSpace[e.CoreSortIdx]
-					if int(centry.Canon) >= len(comp.Canons) {
-						return fail(fmt.Errorf("component/instance: core instance %d: inline export %q references canon %d, out of range", k, e.Name, centry.Canon))
-					}
-					def, wasiCall, cerr := computeCanonHostFunc(ctx, r, comp, cfg, resources, in, comp.Canons[centry.Canon], neededTypes, groupNames, e.Name, coreMemTarget, coreFuncTarget, coreTableTarget)
-					if cerr != nil {
-						return fail(fmt.Errorf("component/instance: core instance %d: inline export %q: %w", k, e.Name, cerr))
-					}
-					if wasiCall != "" {
-						wasiCalls = append(wasiCalls, wasiCall)
-					}
-					canonItemIdx = append(canonItemIdx, len(items))
-					// FromModule/FromName are filled once the merged module exists.
-					items = append(items, shimItem{Sort: shimSortFunc, ExportName: e.Name, Params: def.params, Results: def.results})
-					canonDefs = append(canonDefs, def)
-					continue
-				}
-				// groupNames are the consumer-declared names for neededTypes
-				// lookups; the shim names its alias sources by coreInstanceKey.
-				item, wasiCall, privMod, err := resolveInlineExportItem(ctx, r, comp, cfg, resources, in, e, coreMemSpace, coreTableSpace, coreGlobalSpace, instMods, neededTypes, groupNames, nextPrivateName, coreFuncTarget, coreMemTarget, coreTableTarget)
-				if err != nil {
-					return fail(fmt.Errorf("component/instance: core instance %d: %w", k, err))
-				}
-				items = append(items, item)
-				if wasiCall != "" {
-					wasiCalls = append(wasiCalls, wasiCall)
-				}
-				if privMod != nil {
-					closers = append(closers, privMod)
-				}
-			}
-			// Build the group's one shared host module for all its canon funcs,
-			// then point each canon shim item at its "f<j>" export.
-			cacheableShim := true
-			if len(canonDefs) > 0 {
-				hostMod, herr := buildMergedCanonHostModule(ctx, r, nextPrivateName(), canonDefs)
-				if herr != nil {
-					return fail(fmt.Errorf("component/instance: core instance %d: %w", k, herr))
-				}
-				closers = append(closers, hostMod)
-				// Reference the merged module by a COMPONENT-CONSTANT resolver key
-				// (so the shim bytes are stable and cacheable), registering its
-				// component-constant key in the graph resolver. The Wago adapter
-				// resolves both host and guest modules without exposing engine internals.
-				groupKey := canonGroupKey(k)
-				fromModule := groupKey
-				if _, collides := keyToInst[groupKey]; !collides {
-					keyToInst[groupKey] = hostMod
-				} else {
-					fromModule = hostMod.Name()
-					cacheableShim = false
-				}
-				for j, idx := range canonItemIdx {
-					items[idx].FromModule = fromModule
-					items[idx].FromName = canonExportName(j)
-				}
-			}
-			shimBytes, err := buildPassthroughShim(items)
-			if err != nil {
-				return fail(fmt.Errorf("component/instance: core instance %d: %w", k, err))
-			}
-			// Anonymous like the embedded modules above; consumers import it by
-			// its key via the resolver, not by a global name. Every FromModule is
-			// component-constant (coreInstanceKey(<static index>) + the stable
-			// canon-group key), so shimBytes are identical every instantiation --
-			// route through the CompileCache (a warm cache then skips re-encoding
-			// + recompiling each shim). cacheableShim is false only in the
-			// defensive canon-key fallback above, where the bytes are not stable.
-			mod, err := instantiateCoreModuleCacheable(instCtx, r, cfg, shimBytes, wazy.NewModuleConfig().WithName("").WithStartFunctions(), cacheableShim)
-			if err != nil {
-				return fail(fmt.Errorf("component/instance: instantiate regrouping shim for core instance %d (key %q): %w", k, key, err))
-			}
-			instMods[k] = mod
-			keyToInst[coreInstanceKey(k)] = mod
-			keyToInst[key] = mod
-			closers = append(closers, mod)
-
-		default:
-			return fail(fmt.Errorf("component/instance: core instance %d has unknown kind %#x", k, ci.Kind))
-		}
+	// Core start functions run synchronously during instantiation. A start
+	// calling an async lift through a sync lower must trap before the callee
+	// runs. The shared scheduler lets sibling exports see this state while
+	// the linker builds one component at a time.
+	*graph = graphCore{
+		instance: in, values: values, componentFunc: componentFunc, coreFuncTarget: coreFuncTarget,
+		liftMemory: liftMemory, resolve: resolve, fail: fail, closers: &closers,
+		destructors: instanceDtors, childPlan: childPlan,
 	}
+	in.resourceDtors = instanceDtors
+	in.comp = comp
+	in.isGuestResource = func(rt uint32) bool {
+		_, _, imported := resolveImportedResourceName(comp, rt)
+		return !imported
+	}
+	advanceCore := func(state *graphCore, limit int) error {
+		sh.instantiating = true
+		for k := state.nextCore; k < limit; k++ {
+			ci := comp.CoreInstances[k]
+			// groupNames are the consumer-declared "with" names this instance is
+			// passed under -- the module names a real core module spells its
+			// imports of this group with, hence the neededTypes lookup keys. key
+			// is the first of them (or a synthesized core%d when nothing
+			// references this instance), used for the legacy graph-wide resolver
+			// registration and for diagnostics; identity is coreInstanceKey(k).
+			groupNames := refNames[uint32(k)]
+			key := moduleKeyForGraph(k, groupNames)
 
-	// Recursively instantiate any nested component instances (comp.Instances,
-	// the fused-adapter / nested-composition shape) and link siblings, before
-	// binding exports -- an outer export may alias a nested instance's export.
-	compInstances, subInstances, err := instantiateNestedInstances(ctx, r, comp, cfg, in, componentFunc, coreFuncTarget, resolve)
-	if err != nil {
+			switch ci.Kind {
+			case 0x00: // instantiate a real embedded core module
+				if int(ci.ModuleIdx) >= len(plan.modules) || plan.modules[ci.ModuleIdx] == nil {
+					return fmt.Errorf("component/instance: core instance %d references unresolved core module %d", k, ci.ModuleIdx)
+				}
+				compiled := plan.modules[ci.ModuleIdx]
+				// This instantiation's OWN import environment. Per Binary.md, a
+				// two-level core import is resolved by looking the first name up
+				// "in the named list of core:instantiatearg" of THIS
+				// instantiation -- the args are local bindings, not entries in a
+				// component-wide namespace. Resolving them through the graph-wide
+				// map instead is wrong whenever one name is reused for different
+				// source instances (componentize-py passes ten different
+				// instances as "env") or one instance is bound under several
+				// names. The graph resolver stays as the fallback for a name the
+				// args don't cover.
+				//
+				// Every arg is validated here regardless; a local resolver is
+				// only built when at least one arg actually disagrees with what
+				// the graph-wide map would hand back, so a component with no
+				// name reuse (every fixture in this package, and every
+				// single-library wit-component guest) keeps the pre-existing,
+				// allocation-free path.
+				argCtx := instCtx
+				needLocal := false
+				for _, arg := range ci.Args {
+					src, ok := instMods[int(arg.InstanceIdx)]
+					if !ok {
+						return fmt.Errorf("component/instance: core module %d instantiate arg %q references core instance %d, which was not instantiated", ci.ModuleIdx, arg.Name, arg.InstanceIdx)
+					}
+					if graphResolver(arg.Name) != src {
+						needLocal = true
+					}
+				}
+				if needLocal {
+					args := ci.Args
+					argCtx = api.WithImportResolver(ctx, func(name string) api.Module {
+						for _, arg := range args {
+							if arg.Name == name {
+								return instMods[int(arg.InstanceIdx)]
+							}
+						}
+						return graphResolver(name)
+					})
+				}
+				// WithName("") makes the module anonymous (not registered in the
+				// global name map -- see store_module_list.go's registerModule); its
+				// imports resolve through argCtx's resolver, and other modules
+				// import it by its key, not a global name. WithStartFunctions()
+				// clears wazy's default "run _start on instantiate": an embedded
+				// core module's own _start is invoked later by another module once
+				// the graph is wired (see shim.go), not eagerly here.
+				mod, err := r.InstantiateModule(argCtx, compiled, wazy.NewModuleConfig().WithName("").WithStartFunctions())
+				if err != nil {
+					return fmt.Errorf("component/instance: instantiate core module %d (key %q): %w", ci.ModuleIdx, key, err)
+				}
+				instMods[k] = mod
+				keyToInst[coreInstanceKey(k)] = mod
+				keyToInst[key] = mod
+				closers = append(closers, mod)
+				state.coreModuleCount++
+
+			case 0x01: // inline exports: a passthrough shim regrouping earlier items
+				items := make([]shimItem, 0, len(ci.Exports))
+				// Every canon-produced func in THIS group is packed into ONE shared
+				// host module (built once, below) rather than a module per canon.
+				// canonItemIdx[j] is the items[] slot of the j-th collected canon def,
+				// wired to the merged module's "f<j>" export after it is built.
+				var canonDefs []hostFuncDef
+				var canonItemIdx []int
+				for _, e := range ci.Exports {
+					// Intercept an in-range canon func entry: compute its host func
+					// now, defer the module build so the whole group shares one module.
+					if e.Sort == 0x00 && int(e.CoreSortIdx) < len(comp.CoreFuncSpace) &&
+						comp.CoreFuncSpace[e.CoreSortIdx].Kind == binary.CoreFuncFromCanon {
+						centry := comp.CoreFuncSpace[e.CoreSortIdx]
+						if int(centry.Canon) >= len(comp.Canons) {
+							return fmt.Errorf("component/instance: core instance %d: inline export %q references canon %d, out of range", k, e.Name, centry.Canon)
+						}
+						def, wasiCall, cerr := computeCanonHostFunc(ctx, r, comp, cfg, resources, in, comp.Canons[centry.Canon], neededTypes, groupNames, e.Name, coreMemTarget, coreFuncTarget, coreTableTarget)
+						if cerr != nil {
+							return fmt.Errorf("component/instance: core instance %d: inline export %q: %w", k, e.Name, cerr)
+						}
+						if wasiCall != "" {
+							state.wasiCalls = append(state.wasiCalls, wasiCall)
+						}
+						canonItemIdx = append(canonItemIdx, len(items))
+						// FromModule/FromName are filled once the merged module exists.
+						items = append(items, shimItem{Sort: shimSortFunc, ExportName: e.Name, Params: def.params, Results: def.results})
+						canonDefs = append(canonDefs, def)
+						continue
+					}
+					// groupNames are the consumer-declared names for neededTypes
+					// lookups; the shim names its alias sources by coreInstanceKey.
+					item, wasiCall, privMod, err := resolveInlineExportItem(ctx, r, comp, cfg, resources, in, e, coreMemSpace, coreTableSpace, coreGlobalSpace, coreTagSpace, instMods, neededTypes, groupNames, nextPrivateName, coreFuncTarget, coreMemTarget, coreTableTarget)
+					if err != nil {
+						return fmt.Errorf("component/instance: core instance %d: %w", k, err)
+					}
+					items = append(items, item)
+					if wasiCall != "" {
+						state.wasiCalls = append(state.wasiCalls, wasiCall)
+					}
+					if privMod != nil {
+						closers = append(closers, privMod)
+					}
+				}
+				// Build the group's one shared host module for all its canon funcs,
+				// then point each canon shim item at its "f<j>" export.
+				cacheableShim := true
+				if len(canonDefs) > 0 {
+					hostMod, herr := buildMergedCanonHostModule(ctx, r, nextPrivateName(), canonDefs)
+					if herr != nil {
+						return fmt.Errorf("component/instance: core instance %d: %w", k, herr)
+					}
+					closers = append(closers, hostMod)
+					// Reference the merged module by a COMPONENT-CONSTANT resolver key
+					// (so the shim bytes are stable and cacheable), registering its
+					// component-constant key in the graph resolver. The Wago adapter
+					// resolves both host and guest modules without exposing engine internals.
+					groupKey := canonGroupKey(k)
+					fromModule := groupKey
+					if _, collides := keyToInst[groupKey]; !collides {
+						keyToInst[groupKey] = hostMod
+					} else {
+						fromModule = hostMod.Name()
+						cacheableShim = false
+					}
+					for j, idx := range canonItemIdx {
+						items[idx].FromModule = fromModule
+						items[idx].FromName = canonExportName(j)
+					}
+				}
+				if len(plan.importGroups) != 0 && plan.importGroups[k] {
+					mod, err := forwardImportGroup(instCtx, r, items)
+					if err != nil {
+						return fmt.Errorf("component/instance: core instance %d (key %q): %w", k, key, err)
+					}
+					if mod != nil {
+						instMods[k] = mod
+						keyToInst[coreInstanceKey(k)] = mod
+						keyToInst[key] = mod
+						closers = append(closers, mod)
+						continue
+					}
+				}
+				shimBytes, err := buildPassthroughShim(items)
+				if err != nil {
+					return fmt.Errorf("component/instance: core instance %d: %w", k, err)
+				}
+				// Anonymous like the embedded modules above; consumers import it by
+				// its key via the resolver, not by a global name. Every FromModule is
+				// component-constant (coreInstanceKey(<static index>) + the stable
+				// canon-group key), so shimBytes are identical every instantiation --
+				// route through the CompileCache (a warm cache then skips re-encoding
+				// + recompiling each shim). cacheableShim is false only in the
+				// defensive canon-key fallback above, where the bytes are not stable.
+				mod, err := instantiateCoreModuleCacheable(instCtx, r, cfg, shimBytes, wazy.NewModuleConfig().WithName("").WithPassthroughImports().WithStartFunctions(), cacheableShim)
+				if err != nil {
+					return fmt.Errorf("component/instance: instantiate regrouping shim for core instance %d (key %q): %w", k, key, err)
+				}
+				instMods[k] = mod
+				keyToInst[coreInstanceKey(k)] = mod
+				keyToInst[key] = mod
+				closers = append(closers, mod)
+
+			default:
+				return fmt.Errorf("component/instance: core instance %d has unknown kind %#x", k, ci.Kind)
+			}
+		}
+
+		state.nextCore = limit
+		return nil
+	}
+	if needsOrderedInstantiation(comp, cfg) {
+		graph.advanceCore = advanceCore
+		return nil
+	}
+	if err := advanceCore(graph, len(comp.CoreInstances)); err != nil {
 		return fail(err)
 	}
+	return nil
+}
+
+func bindGraphExports(ctx context.Context, comp *binary.Component, cfg *config, graph *graphCore, compInstances map[int]*Instance, subInstances []*Instance) (*Instance, error) {
+	in := graph.instance
 	closeSubs := func() {
 		for _, s := range subInstances {
 			s.Close(ctx) //nolint:errcheck // best-effort cleanup on an error path
 		}
 	}
 
-	// Resolve every deferred sibling delegate a canon lower's forward
-	// reference queued while the core-instance loop above ran (see
-	// cfg.pendingDelegates' doc) -- every sibling it could possibly need now
-	// exists (instantiateNestedInstances just returned them). Nothing has
-	// dereferenced pd.tgt.sub/.be yet (both hi.fn's and hi.asyncTarget's
-	// closures only read tgt at actual guest-call time, which can't happen
-	// before this Instantiate call returns), so filling them in now is
-	// always in time. Also re-runs the Feature 1 promotion-gate check
-	// computeCanonHostFunc's SYNC-lower arm had to skip (tgt.be wasn't known
-	// yet there) -- see that check's own doc.
-	for _, pd := range cfg.pendingDelegates {
-		sib, ok := compInstances[pd.instIdx]
-		if !ok {
-			closeSubs()
-			return fail(fmt.Errorf("component/instance: component instance %d, referenced by an earlier canon lower, was never instantiated", pd.instIdx))
-		}
-		be, ok := sib.exports[pd.exportName]
-		if !ok {
-			closeSubs()
-			return fail(fmt.Errorf("component/instance: component instance %d has no export %q, referenced by an earlier canon lower", pd.instIdx, pd.exportName))
-		}
-		pd.tgt.sub, pd.tgt.be = sib, be
-		if !pd.isAsyncLower && (be.asyncCallback || be.stackful) {
-			in.mayBlockSync = true
-		}
+	if err := finishAvailableDelegates(in, cfg, compInstances, true); err != nil {
+		closeSubs()
+		return nil, graph.fail(err)
 	}
-	cfg.pendingDelegates = nil
 
 	// All core modules are now instantiated, so every declared guest resource
 	// destructor must resolve and have the canonical (i32) -> () signature.
 	// Lazy registration above exists only for module ordering; it must never
 	// turn an invalid declaration into an omitted destructor.
-	for typeIdx, resolveDtor := range instanceDtors {
+	for typeIdx, resolveDtor := range graph.destructors {
 		fn := resolveDtor()
 		if fn == nil {
 			closeSubs()
-			return fail(fmt.Errorf("component/instance: resource type %d declared destructor is unavailable", typeIdx))
+			return nil, graph.fail(fmt.Errorf("component/instance: resource type %d declared destructor is unavailable", typeIdx))
 		}
 		def := fn.Definition()
 		params, results := def.ParamTypes(), def.ResultTypes()
 		if len(params) != 1 || params[0] != api.ValueTypeI32 || len(results) != 0 {
 			closeSubs()
-			return fail(fmt.Errorf("component/instance: resource type %d destructor must have core signature (i32) -> ()", typeIdx))
+			return nil, graph.fail(fmt.Errorf("component/instance: resource type %d destructor must have core signature (i32) -> ()", typeIdx))
 		}
 	}
 
-	exports, err := bindImportExportsGraph(comp, componentFunc, coreFuncTarget, resolve, cfg.compileCache, compInstances)
+	exports, err := bindImportExportsGraph(comp, cfg, graph.componentFunc, graph.coreFuncTarget, graph.liftMemory, graph.resolve, cfg.compileCache, compInstances)
 	if err != nil {
 		closeSubs()
-		return fail(err)
+		return nil, graph.fail(err)
 	}
 
-	// The remaining fields are filled in on the SAME *Instance the async
-	// builtins above already closed over (see in's allocation, near the top
-	// of this function) -- not a fresh struct literal.
+	// Fill in the same Instance captured by the canonical ABI wrappers.
 	in.exports = exports
-	in.instanceExports = buildInstanceExportIndex(exports)
-	in.closers = closers
-	in.subInstances = subInstances
-	in.resourceDtors = instanceDtors
-	in.resCanon = cfg.resCanon
-	in.resourceOrigin = cfg.resourceOrigin
-	in.comp = comp
-	in.coreModuleCount = coreModuleCount
-	in.wasiCalls = wasiCalls
-	in.hostState = cfg.hostState
-	// A resource type index is guest-owned unless it aliases an imported
-	// instance's export (a host-provided resource) -- see resolveArgHandles.
-	in.isGuestResource = func(rt uint32) bool {
-		_, _, imported := resolveImportedResourceName(comp, rt)
-		return !imported
+	for _, exported := range comp.Exports {
+		if exported.ExternType == 0x02 {
+			if in.valueExports == nil {
+				in.valueExports = make(map[string]abi.Value)
+			}
+			value, err := graph.takeValue(exported.ExternIndex, compInstances)
+			if err != nil {
+				closeSubs()
+				return nil, graph.fail(fmt.Errorf("component/instance: export %q: %w", exported.Name, err))
+			}
+			in.valueExports[exported.Name] = value
+		}
 	}
+	for _, exported := range comp.Exports {
+		if exported.ExternType != 0x04 {
+			continue
+		}
+		value, err := resolveComponentValue(comp, cfg, compInstances, exported.ExternIndex, 0)
+		if err != nil {
+			closeSubs()
+			return nil, graph.fail(fmt.Errorf("component/instance: export %q: %w", exported.Name, err))
+		}
+		if in.componentExports == nil {
+			in.componentExports = make(map[string]componentValue)
+		}
+		in.componentExports[exported.Name] = value
+	}
+	for _, exported := range comp.Exports {
+		if exported.ExternType != 0x00 || exported.CoreSort != 0x11 {
+			continue
+		}
+		moduleBytes, err := resolveCoreModuleValueBytes(comp, comp.Bytes, cfg, exported.ExternIndex, 0)
+		if err != nil {
+			closeSubs()
+			return nil, graph.fail(fmt.Errorf("component/instance: export core module %q: %w", exported.Name, err))
+		}
+		if in.coreModules == nil {
+			in.coreModules = make(map[string][]byte)
+		}
+		in.coreModules[exported.Name] = moduleBytes
+	}
+	// Inline instances can wrap a value aliased from an earlier inline
+	// instance. Transfer the outside values before visiting their sources.
+	for i := len(comp.InlineValues) - 1; i >= 0; i-- {
+		index := comp.InlineValues[i]
+		if graph.inlineTaken[index] {
+			continue
+		}
+		value, err := graph.takeValue(index, compInstances)
+		if err != nil {
+			closeSubs()
+			return nil, graph.fail(err)
+		}
+		if in.inlineValues == nil {
+			in.inlineValues = make(map[uint32]abi.Value)
+		}
+		in.inlineValues[index] = value
+	}
+	in.instanceExports = buildInstanceExportIndex(exports)
+	in.closers = *graph.closers
+	in.subInstances = subInstances
+	in.instanceChildren = compInstances
+	in.coreModuleCount = graph.coreModuleCount
+	in.wasiCalls = graph.wasiCalls
 	return in, nil
 }
 
-// instantiateNestedInstances recursively instantiates comp.Instances -- the
-// nested-component-composition shape, where one component binary declares
-// nested component *definitions*, instantiates them, and links a sibling's
-// export into a later sibling's import (the fused-adapter test shape). It
-// returns a map from component-instance index (imported instances first, then
-// comp.Instances) to the sub-Instance, plus the sub-Instances in creation order
-// for Close.
-//
-// The key reuse: a sibling's lifted export is exactly a host import for the
-// importer, so it is wired in as a delegating hostImport and the existing
-// canon-lower/buildHostWrapper path lowers calls to it unchanged. Kind 0x01
-// (inline-export) instances are the pass-through-shim shape handled in
-// bindInstanceExportGraph, not here.
-//
-// in/componentFunc/coreFuncTarget/resolve are the OUTER component's own
-// (already fully core-instance-instantiated, since this runs after that
-// loop) Instance and static-resolution closures -- threaded through purely
-// so outerFuncArgImport can build a delegating hostImport for a `(with "x"
-// (func N))` arg naming the outer's OWN local func (a plain canon lift, not
-// an alias at all -- trap-on-reenter.wast's shape) exactly like it already
-// does for a sibling's export.
-func instantiateNestedInstances(ctx context.Context, r wazy.Runtime, comp *binary.Component, cfg *config, in *Instance, componentFunc func(uint32) (bool, int, aliasTarget, error), coreFuncTarget func(int) (api.Module, string, error), resolve abi.Resolver) (map[int]*Instance, []*Instance, error) {
-	if len(comp.Instances) == 0 {
-		return nil, nil, nil
+// A core lower may be linked before the child exporting its target is ready.
+func finishAvailableDelegates(in *Instance, cfg *config, children map[int]*Instance, final bool) error {
+	pending := cfg.pendingDelegates[:0]
+	for _, pd := range cfg.pendingDelegates {
+		child := children[pd.instIdx]
+		if child == nil {
+			if final {
+				return fmt.Errorf("component/instance: component instance %d, referenced by an earlier canon lower, was never instantiated", pd.instIdx)
+			}
+			pending = append(pending, pd)
+			continue
+		}
+		be, ok := child.exports[pd.exportName]
+		if !ok {
+			return fmt.Errorf("component/instance: component instance %d has no export %q, referenced by an earlier canon lower", pd.instIdx, pd.exportName)
+		}
+		pd.tgt.sub, pd.tgt.be = child, be
+		if !pd.isAsyncLower && (be.asyncCallback || be.stackful) {
+			in.mayBlockSync = true
+			in.syncTaskNeeded = true
+		}
 	}
+	clear(cfg.pendingDelegates[len(pending):])
+	if len(pending) == 0 {
+		pending = nil
+	}
+	cfg.pendingDelegates = pending
+	return nil
+}
+
+// graphFrame retains one component's linking state while its children are built.
+// An explicit chain lets TinyGo link deeply nested components on a fixed stack.
+type graphFrame struct {
+	parent   *graphFrame
+	index    int // this child's index in its parent's component instance space
+	comp     *binary.Component
+	cfg      *config
+	core     graphCore
+	children nestedInstances
+	started  bool
+}
+
+// nestedInstancePlan depends only on the decoded component. Neither map entries
+// nor index slots change after planning, so all runs can share them.
+type nestedInstancePlan struct {
+	indices []int
+	needed  map[int]bool
+}
+
+type nestedInstances struct {
+	nestedInstancePlan
+	byIndex map[int]*Instance
+	ordered []*Instance
+	next    int
+}
+
+func newNestedInstances(plan nestedInstancePlan) nestedInstances {
+	if len(plan.indices) == 0 {
+		return nestedInstances{}
+	}
+	return nestedInstances{nestedInstancePlan: plan, byIndex: make(map[int]*Instance, len(plan.indices))}
+}
+
+func planNestedInstances(comp *binary.Component) nestedInstancePlan {
+	if len(comp.Instances) == 0 {
+		return nestedInstancePlan{}
+	}
+
 	// spaceIdx[i] is the component instance index space slot comp.Instances[i]
 	// occupies -- NOT numImported+i, since an instance export interleaved
 	// between two instance definitions introduces an aliasing index of its own
@@ -810,8 +961,18 @@ func instantiateNestedInstances(ctx context.Context, r wazy.Runtime, comp *binar
 	// instance index, matching this func's compInstIdx.
 	exportedAsInstance := make(map[int]bool)
 	for _, exp := range comp.Exports {
-		if exp.ExternType == 0x05 {
-			exportedAsInstance[int(exp.ExternIndex)] = true
+		if exp.ExternType != 0x05 {
+			continue
+		}
+		localIdx, ok := componentInstanceDef(comp, exp.ExternIndex)
+		if !ok || localIdx >= len(comp.Instances) {
+			continue
+		}
+		inst := comp.Instances[localIdx]
+		if inst.Kind == 0x00 {
+			if child, ok := comp.ResolveComponentDefinition(inst.ComponentIdx); ok && validateShimComponent(child) == nil {
+				exportedAsInstance[int(exp.ExternIndex)] = true
+			}
 		}
 	}
 
@@ -832,7 +993,7 @@ func instantiateNestedInstances(ctx context.Context, r wazy.Runtime, comp *binar
 		}
 	}
 	if len(needed) == 0 {
-		return nil, nil, nil
+		return nestedInstancePlan{}
 	}
 	// Pull in transitive dependencies: a needed instance's instance-args name
 	// earlier (forward-declared) siblings it links, which must exist first.
@@ -847,178 +1008,415 @@ func instantiateNestedInstances(ctx context.Context, r wazy.Runtime, comp *binar
 		}
 	}
 
-	byIdx := make(map[int]*Instance, len(comp.Instances))
-	var order []*Instance
-	failClose := func() {
-		for _, s := range order {
-			s.Close(ctx) //nolint:errcheck // best-effort cleanup on an error path
-		}
-	}
-	for i, inst := range comp.Instances {
-		compInstIdx := spaceIdx[i]
-		if !needed[compInstIdx] || inst.Kind != 0x00 {
-			continue
-		}
-		if int(inst.ComponentIdx) >= len(comp.NestedComponents) {
-			failClose()
-			return nil, nil, fmt.Errorf("component/instance: component instance %d references nested component %d, out of range of %d", compInstIdx, inst.ComponentIdx, len(comp.NestedComponents))
-		}
-		nested := comp.NestedComponents[inst.ComponentIdx]
+	return nestedInstancePlan{indices: spaceIdx, needed: needed}
+}
 
-		// A pure re-export shim (no core module/canon of its own) is seen
-		// through by bindInstanceExportGraph -- it just re-exports funcs passed
-		// as instantiate-args, which are this component's own canon lifts. Don't
-		// recursively instantiate it here (its args are funcs, not siblings);
-		// only a nested component with its own core module/canons (the fused-
-		// adapter shape) needs real instantiation and sibling linking.
-		if validateShimComponent(nested) == nil {
-			continue
-		}
-
-		// Build the nested component's import environment from the instantiate
-		// args. An instance arg names a sibling sub-Instance; each of its
-		// plain-func exports satisfies the nested component's instance import of
-		// the same (arg) name, matched by func name. A resource the sibling
-		// EXPORTS is lined up with the nested component's import of the same name
-		// so a handle crossing the boundary is transferred by rep into the
-		// nested component's own table under its own resource index, and the
-		// sibling's (definer's) destructor is registered under the tag the nested
-		// component's resource.drop uses.
-		subCfg := &config{
-			imports:          map[importKey]*hostImport{},
-			compileCache:     cfg.compileCache,
-			resCanon:         nested.ResourceDefIndex, // reduce a resource's deftype/export-alias indices to one tag
-			importedResDtors: map[uint32]func() api.Function{},
-			resourceOrigin:   map[uint32]resourceIdentity{},
-			hostResDtors:     map[uint32]func(context.Context, uint32) error{},
-			sharedSched:      cfg.sharedSched, // see instantiateGraph's "sh" resolution below
-		}
-		// typeArgTags maps a resource type the nested component IMPORTS (by its
-		// own type-import TypeSpace index) to the composition-global tag the outer
-		// provides for it -- so the nested component's own<r>/borrow<r>/
-		// resource.drop tag the shared handle table consistently with the
-		// provider (a host resource passed in as a `(with "r" (type ...))` arg).
-		typeArgTags := map[uint32]uint32{}
-		for _, arg := range inst.Args {
-			switch arg.Sort {
-			case 0x05: // instance: a sibling sub-Instance
-				sib, ok := byIdx[int(arg.SortIdx)]
-				if !ok {
-					failClose()
-					return nil, nil, fmt.Errorf("component/instance: component instance %d arg %q references instance %d, which is not a prior nested instantiation", compInstIdx, arg.Name, arg.SortIdx)
-				}
-				// Line up the sibling's exported resources with the nested
-				// component's imports of the same name, plus the definer's dtor
-				// and its composition-wide resourceIdentity (so a LATER sibling
-				// that imports the very same resource through sib -- without sib
-				// itself re-exporting it by name, e.g. dont-drop's `(borrow $R)`
-				// param in drop-cross-task-borrow.wast, where $D never exports
-				// "R" at all -- can still recognize it as the same resource; see
-				// provToImp below and resourceIdentity's doc).
-				importerResIdx := importedResourceIndices(nested, arg.Name)
-				provDefToName := map[uint32]string{}
-				if sib.comp != nil {
-					for rname, sibDef := range exportedResourceDefs(sib.comp) {
-						provDefToName[sibDef] = rname
-						if dIdx, ok := importerResIdx[rname]; ok {
-							tag := nested.ResourceDefIndex(dIdx)
-							if dtor := sib.resourceDtors[sibDef]; dtor != nil {
-								subCfg.importedResDtors[tag] = dtor
-							}
-							subCfg.resourceOrigin[tag] = sib.originOf(sibDef)
-						}
-					}
-				}
-				// provToImp translates a resource type index as it appears in
-				// sib's OWN func descriptors (e.g. sib's borrow<R> param) to
-				// nested's local resource tag for the SAME underlying resource.
-				// Try resourceIdentity first: it matches even when sib itself
-				// never re-exports the resource under any name (sib merely
-				// reuses a resource it imports from a further sibling) -- the
-				// name-based provDefToName/importerResIdx pair (populated only
-				// from sib's OWN exports) can't see that case at all. Fall back
-				// to the name-based path for anything resourceIdentity doesn't
-				// (yet) cover, preserving prior behavior exactly when it applied.
-				provToImp := func(provIdx uint32) (uint32, bool) {
-					origin := sib.originOf(sib.canonTag(provIdx))
-					for dIdx, o := range subCfg.resourceOrigin {
-						if o == origin {
-							return dIdx, true
-						}
-					}
-					name, ok := provDefToName[sib.canonTag(provIdx)]
-					if !ok {
-						return 0, false
-					}
-					dIdx, ok := importerResIdx[name]
-					return dIdx, ok
-				}
-				for name, be := range sib.exports {
-					if strings.ContainsRune(name, '#') { // interface-member export, not a plain func
-						continue
-					}
-					hi := delegatingHostImport(sib, name, be, provToImp) // sync arm, unchanged
-					// Register the async arm too (Phase 3, docs/component-
-					// model-async-phase3-design.md §3.1): an async lower
-					// through this import now routes to sib's export as a
-					// guestTask instead of bind-failing with "register it
-					// with WithAsyncImport instead" -- see
-					// computeCanonHostFunc's lower case and
-					// buildAsyncHostWrapper's callee arm.
-					hi.asyncTarget = &guestAsyncTarget{sub: sib, be: be, exportName: name, provToImp: provToImp}
-					subCfg.imports[mkImportKey(arg.Name, name)] = hi
-				}
-
-			case 0x01: // func: satisfy the nested component's func import of the
-				// same name with whatever the outer's aliased func names --
-				// either a host import (outerFuncArgImport falls back to
-				// importInterfaceName) or, just as often in the async
-				// suites' multi-nested-component .wast shape, a single named
-				// export of an earlier sibling nested instance (byIdx).
-				hi, err := outerFuncArgImport(comp, cfg, in, byIdx, arg.SortIdx, componentFunc, coreFuncTarget, resolve)
-				if err != nil {
-					failClose()
-					return nil, nil, fmt.Errorf("component/instance: component instance %d arg %q: %w", compInstIdx, arg.Name, err)
-				}
-				subCfg.imports[mkImportKey(arg.Name, "")] = hi
-
-			case 0x03: // type: pass a resource type in. Tag the nested component's
-				// import of it with the outer's tag for the same resource, and
-				// carry the host destructor.
-				tag := effectiveResourceTypeIdx(comp, cfg, arg.SortIdx)
-				if idx, ok := importedTypeIndex(nested, arg.Name); ok {
-					typeArgTags[idx] = tag
-				}
-				if dtor := cfg.hostResDtors[tag]; dtor != nil {
-					subCfg.hostResDtors[tag] = dtor
-				}
-
-			default:
-				failClose()
-				return nil, nil, fmt.Errorf("component/instance: component instance %d arg %q: unsupported sort %#x", compInstIdx, arg.Name, arg.Sort)
+// nextChild prepares dependencies in declaration order, so an instance can
+// pass its earlier siblings and the parent core exports into the child.
+func (f *graphFrame) nextChild(ctx context.Context) (child *binary.Component, cfg *config, index int, err error) {
+	children := &f.children
+	for children.next < len(children.indices) {
+		i := children.next
+		children.next++
+		index := children.indices[i]
+		inst := &f.comp.Instances[i]
+		if f.core.advanceCore != nil {
+			if err := f.advanceTo(ctx, inst.CoreInstanceCount, i); err != nil {
+				return nil, nil, 0, err
 			}
 		}
-		// If any type args mapped a nested type import to an outer tag, layer that
-		// over the default deftype/export-alias canonicalizer.
-		if len(typeArgTags) > 0 {
-			base := nested.ResourceDefIndex
-			subCfg.resCanon = func(idx uint32) uint32 {
-				if t, ok := typeArgTags[idx]; ok {
-					return t
-				}
-				return base(idx)
-			}
+		if !children.needed[index] || inst.Kind != 0x00 {
+			continue
 		}
-
-		sub, err := instantiateGraph(ctx, r, nested, nested.Bytes, subCfg)
+		value, err := resolveComponentValue(f.comp, f.cfg, children.byIndex, inst.ComponentIdx, 0)
 		if err != nil {
-			failClose()
-			return nil, nil, fmt.Errorf("component/instance: nested component instance %d: %w", compInstIdx, err)
+			return nil, nil, 0, fmt.Errorf("component/instance: component instance %d: %w", index, err)
 		}
-		byIdx[compInstIdx] = sub
-		order = append(order, sub)
+		child := value.definition
+		// Interface exports already look through pure re-export shims.
+		if validateShimComponent(child) == nil {
+			continue
+		}
+		cfg, err := nestedGraphConfig(f.comp, f.cfg, &f.core, children.byIndex, child, inst, index)
+		if err == nil {
+			cfg.outerScope = value.outer
+		}
+		return child, cfg, index, err
 	}
-	return byIdx, order, nil
+	return nil, nil, 0, nil
+}
+
+// advanceTo runs the declarations before the next child, or all remaining
+// declarations when called at the end of the graph.
+func (f *graphFrame) advanceTo(ctx context.Context, coreLimit, childLimit int) error {
+	start := f.comp.Start
+	if start != nil && !f.started && childLimit >= start.InstanceCount {
+		if err := f.core.advanceCore(&f.core, start.CoreInstanceCount); err != nil {
+			return err
+		}
+		if err := finishAvailableDelegates(f.core.instance, f.cfg, f.children.byIndex, false); err != nil {
+			return err
+		}
+		f.started = true
+		if err := runComponentStart(ctx, f.comp, f.cfg, &f.core, f.children.byIndex); err != nil {
+			return err
+		}
+	}
+	return f.core.advanceCore(&f.core, coreLimit)
+}
+
+func linkNestedGraph(ctx context.Context, r wazy.Runtime, frame *graphFrame) (*Instance, error) {
+	for {
+		child, cfg, index, err := frame.nextChild(ctx)
+		if err != nil {
+			return nil, frame.unwind(ctx, frame.abort(ctx, err))
+		}
+		if child != nil {
+			next := &graphFrame{parent: frame, index: index, comp: child, cfg: cfg}
+			if err := instantiateGraphCore(ctx, r, child, child.Bytes, cfg, &next.core); err != nil {
+				next.core.endInstantiation()
+				err = frame.abort(ctx, nestedInstanceError(index, err))
+				return nil, frame.unwind(ctx, err)
+			}
+			next.children = newNestedInstances(next.core.childPlan)
+			frame = next
+			continue
+		}
+		if frame.core.advanceCore != nil {
+			if err := frame.advanceTo(ctx, len(frame.comp.CoreInstances), len(frame.comp.Instances)); err != nil {
+				return nil, frame.unwind(ctx, frame.abort(ctx, err))
+			}
+			frame.core.advanceCore = nil
+		}
+		in, err := bindGraphExports(ctx, frame.comp, frame.cfg, &frame.core, frame.children.byIndex, frame.children.ordered)
+		if err != nil {
+			return nil, frame.unwind(ctx, err)
+		}
+		if frame.parent == nil {
+			return in, nil
+		}
+		frame.core.endInstantiation()
+		parent := frame.parent
+		parent.children.byIndex[frame.index] = in
+		parent.children.ordered = append(parent.children.ordered, in)
+		frame = parent
+	}
+}
+
+func (f *graphFrame) abort(ctx context.Context, err error) error {
+	if f.started {
+		in := f.core.instance
+		in.closers = *f.core.closers
+		in.subInstances = f.children.ordered
+		return errors.Join(err, in.Close(context.WithoutCancel(ctx)))
+	}
+	for _, child := range f.children.ordered {
+		child.Close(ctx) //nolint:errcheck // best-effort cleanup on failure
+	}
+	return f.core.fail(err)
+}
+
+// unwind starts after the current component has released its own resources.
+func (f *graphFrame) unwind(ctx context.Context, err error) error {
+	for f.parent != nil {
+		f.core.endInstantiation()
+		index := f.index
+		f = f.parent
+		err = f.abort(ctx, nestedInstanceError(index, err))
+	}
+	return err
+}
+
+func nestedInstanceError(index int, err error) error {
+	return fmt.Errorf("component/instance: nested component instance %d: %w", index, err)
+}
+
+// Resolve sibling imports before initializing the child.
+func nestedGraphConfig(comp *binary.Component, cfg *config, graph *graphCore, byIdx map[int]*Instance, nested *binary.Component, inst *binary.Instance, compInstIdx int) (*config, error) {
+	// Build the nested component's import environment from the instantiate
+	// args. An instance arg names a sibling sub-Instance; each of its
+	// plain-func exports satisfies the nested component's instance import of
+	// the same (arg) name, matched by func name. A resource the sibling
+	// EXPORTS is lined up with the nested component's import of the same name
+	// so a handle crossing the boundary is transferred by rep into the
+	// nested component's own table under its own resource index, and the
+	// sibling's (definer's) destructor is registered under the tag the nested
+	// component's resource.drop uses.
+	subCfg := &config{
+		imports:              map[importKey]*hostImport{},
+		coreModules:          map[importKey][]byte{},
+		componentImports:     map[string]componentValue{},
+		compileCache:         cfg.compileCache,
+		resCanon:             nested.ResourceDefIndex, // reduce a resource's deftype/export-alias indices to one tag
+		importedResDtors:     map[uint32]func() api.Function{},
+		resourceOrigin:       map[uint32]resourceIdentity{},
+		hostResDtors:         map[uint32]func(context.Context, uint32) error{},
+		sharedSched:          cfg.sharedSched,
+		orderedInstantiation: graph.advanceCore != nil,
+	}
+	bindResourceTypeArguments(comp, cfg, byIdx, nested, subCfg, inst)
+	nextImportedResourceTag := uint32(1 << 23)
+	for _, arg := range inst.Args {
+		switch arg.Sort {
+		case 0x00: // core module: pass the resolved module value into the
+			// nested component's top-level core module import.
+			if arg.CoreSort != 0x11 {
+				return nil, fmt.Errorf("component/instance: component instance %d arg %q: unsupported core sort %#x", compInstIdx, arg.Name, arg.CoreSort)
+			}
+			moduleBytes, err := resolveNestedCoreModuleArgument(comp, cfg, byIdx, arg.SortIdx, 0)
+			if err != nil {
+				return nil, fmt.Errorf("component/instance: component instance %d arg %q: %w", compInstIdx, arg.Name, err)
+			}
+			subCfg.coreModules[mkImportKey(arg.Name, "")] = moduleBytes
+
+		case 0x02:
+			if subCfg.valueImports == nil {
+				subCfg.valueImports = make(map[string]abi.Value)
+			}
+			for _, imported := range nested.Imports {
+				if imported.Name == arg.Name && imported.ExternType == 0x02 &&
+					!binary.ComponentValueTypeMatches(nested, *imported.ValueType, comp, comp.ValueSpace[arg.SortIdx]) {
+					return nil, fmt.Errorf("component/instance: component instance %d value argument %q has an incompatible type", compInstIdx, arg.Name)
+				}
+			}
+			value, err := graph.takeValue(arg.SortIdx, byIdx)
+			if err != nil {
+				return nil, fmt.Errorf("component/instance: component instance %d argument %q: %w", compInstIdx, arg.Name, err)
+			}
+			subCfg.valueImports[arg.Name] = value
+
+		case 0x05: // instance: a sibling sub-Instance
+			sib := runtimeNestedInstance(comp, byIdx, arg.SortIdx, 0)
+			if err := forwardInstanceCoreModules(comp, cfg, nested, subCfg, arg, sib, 0); err != nil {
+				return nil, fmt.Errorf("component/instance: component instance %d arg %q: %w", compInstIdx, arg.Name, err)
+			}
+			if sib == nil {
+				reexported := forwardReexportedResources(comp, byIdx, arg.SortIdx, nil, subCfg, arg.Name, &nextImportedResourceTag, 0)
+				if members := runtimeInstanceMembers(comp, byIdx, arg.SortIdx, 0, false); members != nil {
+					for name, member := range members {
+						provider := member.owner
+						if member.be.home != nil {
+							provider = member.be.home
+						}
+						provToImp := func(index uint32) (uint32, bool) {
+							return resourceTagForOrigin(subCfg.resourceOrigin, provider.originOf(provider.canonTag(index)))
+						}
+						hi := delegatingHostImport(member.owner, name, member.be, provToImp)
+						hi.asyncTarget = &guestAsyncTarget{sub: member.owner, be: member.be, exportName: name, provToImp: provToImp}
+						iface, function := arg.Name, name
+						if split := strings.LastIndexByte(name, '#'); split >= 0 {
+							iface = instanceExportKey(iface, name[:split])
+							function = name[split+1:]
+						}
+						subCfg.imports[mkImportKey(iface, function)] = hi
+					}
+					continue
+				}
+				if reexported {
+					continue
+				}
+				if forwarded, err := forwardSyntheticInstance(comp, cfg, graph, byIdx, arg.SortIdx, subCfg, arg.Name, &nextImportedResourceTag, 0); err != nil {
+					return nil, fmt.Errorf("component/instance: component instance %d arg %q: %w", compInstIdx, arg.Name, err)
+				} else if forwarded {
+					continue
+				}
+				if host, err := importedInterface(comp, arg.SortIdx); err == nil {
+					if err := forwardHostInterface(comp, arg.SortIdx, nil, cfg, graph.instance, host, subCfg, arg.Name, 0); err != nil {
+						return nil, fmt.Errorf("component/instance: component instance %d arg %q: %w", compInstIdx, arg.Name, err)
+					}
+					continue
+				}
+				return nil, fmt.Errorf("component/instance: component instance %d arg %q references instance %d, which is not a prior nested instantiation", compInstIdx, arg.Name, arg.SortIdx)
+			}
+			// Line up the sibling's exported resources with the nested
+			// component's imports of the same name, plus the definer's dtor
+			// and its composition-wide resourceIdentity (so a LATER sibling
+			// that imports the very same resource through sib -- without sib
+			// itself re-exporting it by name, e.g. dont-drop's `(borrow $R)`
+			// param in drop-cross-task-borrow.wast, where $D never exports
+			// "R" at all -- can still recognize it as the same resource; see
+			// provToImp below and resourceIdentity's doc).
+			importerResIdx := importedResourceIndices(nested, arg.Name, &nextImportedResourceTag)
+			provDefToName := map[uint32]string{}
+			if sib.comp != nil {
+				for rname, sibDef := range exportedResourceDefs(sib.comp) {
+					provDefToName[sibDef] = rname
+					if dIdx, ok := importerResIdx[rname]; ok {
+						tag := nested.ResourceDefIndex(dIdx)
+						bindResourceName(subCfg, arg.Name, rname, tag)
+						if dtor := sib.resourceDtors[sibDef]; dtor != nil {
+							subCfg.importedResDtors[tag] = dtor
+						}
+						subCfg.resourceOrigin[tag] = sib.originOf(sibDef)
+					}
+				}
+			}
+			// provToImp translates a resource type index as it appears in
+			// sib's OWN func descriptors (e.g. sib's borrow<R> param) to
+			// nested's local resource tag for the SAME underlying resource.
+			// Try resourceIdentity first: it matches even when sib itself
+			// never re-exports the resource under any name (sib merely
+			// reuses a resource it imports from a further sibling) -- the
+			// name-based provDefToName/importerResIdx pair (populated only
+			// from sib's OWN exports) can't see that case at all. Fall back
+			// to the name-based path for anything resourceIdentity doesn't
+			// (yet) cover, preserving prior behavior exactly when it applied.
+			provToImp := func(provIdx uint32) (uint32, bool) {
+				origin := sib.originOf(sib.canonTag(provIdx))
+				for dIdx, o := range subCfg.resourceOrigin {
+					if o == origin {
+						return dIdx, true
+					}
+				}
+				name, ok := provDefToName[sib.canonTag(provIdx)]
+				if !ok {
+					return 0, false
+				}
+				dIdx, ok := importerResIdx[name]
+				return dIdx, ok
+			}
+			for name, be := range sib.exports {
+				if strings.ContainsRune(name, '#') { // interface-member export, not a plain func
+					continue
+				}
+				hi := delegatingHostImport(sib, name, be, provToImp) // sync arm, unchanged
+				// Register the async arm too (Phase 3, docs/component-
+				// model-async-phase3-design.md §3.1): an async lower
+				// through this import now routes to sib's export as a
+				// guestTask instead of bind-failing with "register it
+				// with WithAsyncImport instead" -- see
+				// computeCanonHostFunc's lower case and
+				// buildAsyncHostWrapper's callee arm.
+				hi.asyncTarget = &guestAsyncTarget{sub: sib, be: be, exportName: name, provToImp: provToImp}
+				subCfg.imports[mkImportKey(arg.Name, name)] = hi
+			}
+
+		case 0x01: // func: satisfy the nested component's func import of the
+			// same name with whatever the outer's aliased func names --
+			// either a host import (outerFuncArgImport falls back to
+			// importedInterface) or, just as often in the async
+			// suites' multi-nested-component .wast shape, a single named
+			// export of an earlier sibling nested instance (byIdx).
+			hi, err := outerFuncArgImport(comp, cfg, subCfg, graph.instance, byIdx, arg.SortIdx, graph.componentFunc, graph.coreFuncTarget, graph.liftMemory, graph.resolve)
+			if err != nil {
+				return nil, fmt.Errorf("component/instance: component instance %d arg %q: %w", compInstIdx, arg.Name, err)
+			}
+			subCfg.imports[mkImportKey(arg.Name, "")] = hi
+			subCfg.hostState = cfg.hostState
+
+		case 0x03: // type: bound before resolving the functions above
+
+		case 0x04: // component: pass an immutable decoded component value. Each
+			// later instantiate still creates independent runtime state.
+			provided, err := resolveComponentValue(comp, cfg, byIdx, arg.SortIdx, 0)
+			if err != nil {
+				return nil, fmt.Errorf("component/instance: component instance %d arg %q: %w", compInstIdx, arg.Name, err)
+			}
+			subCfg.componentImports[arg.Name] = provided
+
+		default:
+			return nil, fmt.Errorf("component/instance: component instance %d arg %q: unsupported sort %#x", compInstIdx, arg.Name, arg.Sort)
+		}
+	}
+	return subCfg, nil
+}
+
+// forwardSyntheticInstance flattens an inline-export component instance into
+// the import keys used by a nested component. Nested instance members extend
+// the interface path with '#', matching importedInterface's alias traversal.
+func forwardSyntheticInstance(comp *binary.Component, cfg *config, graph *graphCore, byIdx map[int]*Instance, index uint32, child *config, path string, nextTag *uint32, depth int) (bool, error) {
+	if depth > 64 {
+		return false, fmt.Errorf("synthetic instance nesting exceeds limit")
+	}
+	localIdx, ok := componentInstanceDef(comp, index)
+	if !ok || localIdx >= len(comp.Instances) {
+		return false, nil
+	}
+	inst := comp.Instances[localIdx]
+	if inst.Kind != 0x01 {
+		return false, nil
+	}
+	// A function may appear before the resource type in the export list.
+	// Bind all resource names before translating function signatures.
+	for _, member := range inst.Exports {
+		if member.Sort != 0x03 {
+			continue
+		}
+		if origin, ok := siblingResourceOrigin(comp, byIdx, member.SortIdx); ok {
+			bindGuestResourceName(child, path, member.Name, origin, nextTag)
+		} else if tag, ok := registeredResourceTag(comp, cfg, member.SortIdx, 0); ok {
+			forwardHostResource(cfg, graph.instance, child, path, member.Name, tag)
+		}
+	}
+	for _, member := range inst.Exports {
+		switch member.Sort {
+		case 0x00: // core module
+			if member.CoreSort != 0x11 {
+				continue
+			}
+			moduleBytes, err := resolveNestedCoreModuleArgument(comp, cfg, byIdx, member.SortIdx, depth+1)
+			if err != nil {
+				return false, fmt.Errorf("synthetic instance %d core module %q: %w", index, member.Name, err)
+			}
+			child.coreModules[mkImportKey(path, member.Name)] = moduleBytes
+		case 0x01: // func
+			hi, err := outerFuncArgImport(comp, cfg, child, graph.instance, byIdx, member.SortIdx, graph.componentFunc, graph.coreFuncTarget, graph.liftMemory, graph.resolve)
+			if err != nil {
+				return false, fmt.Errorf("synthetic instance %d func %q: %w", index, member.Name, err)
+			}
+			child.imports[mkImportKey(path, member.Name)] = hi
+			child.hostState = cfg.hostState
+		case 0x05: // nested instance
+			memberPath := instanceExportKey(path, member.Name)
+			if host, err := importedInterface(comp, member.SortIdx); err == nil {
+				if err := forwardHostInterface(comp, member.SortIdx, nil, cfg, graph.instance, host, child, memberPath, depth+1); err != nil {
+					return false, err
+				}
+				continue
+			}
+			forwarded, err := forwardSyntheticInstance(comp, cfg, graph, byIdx, member.SortIdx, child, memberPath, nextTag, depth+1)
+			if err != nil {
+				return false, err
+			}
+			if !forwarded {
+				return false, fmt.Errorf("synthetic instance %d member %q does not resolve to an imported or inline instance", index, member.Name)
+			}
+		}
+	}
+	return true, nil
+}
+
+func resolveNestedCoreModuleArgument(comp *binary.Component, cfg *config, byIdx map[int]*Instance, index uint32, depth int) ([]byte, error) {
+	if depth >= 64 || int(index) >= len(comp.CoreModuleSpace) {
+		return resolveCoreModuleValueBytes(comp, comp.Bytes, cfg, index, depth)
+	}
+	entry := comp.CoreModuleSpace[index]
+	switch entry.Kind {
+	case binary.CoreModuleFromAlias:
+		if int(entry.Index) >= len(comp.Aliases) {
+			return nil, fmt.Errorf("core module alias %d out of range", entry.Index)
+		}
+		alias := comp.Aliases[entry.Index]
+		if alias.TargetKind == 0x02 {
+			if alias.OuterCount == 0 {
+				return resolveNestedCoreModuleArgument(comp, cfg, byIdx, alias.OuterIndex, depth+1)
+			}
+			return resolveOuterCoreModule(cfg, alias, depth+1)
+		}
+		if sibling := byIdx[int(alias.InstanceIdx)]; sibling != nil {
+			moduleBytes, ok := sibling.CoreModule(alias.Name)
+			if !ok {
+				return nil, fmt.Errorf("component instance %d has no core module export %q", alias.InstanceIdx, alias.Name)
+			}
+			return moduleBytes, nil
+		}
+	case binary.CoreModuleFromExport:
+		if int(entry.Index) >= len(comp.Exports) {
+			return nil, fmt.Errorf("core module export %d out of range", entry.Index)
+		}
+		return resolveNestedCoreModuleArgument(comp, cfg, byIdx, comp.Exports[entry.Index].ExternIndex, depth+1)
+	}
+	return resolveCoreModuleValueBytes(comp, comp.Bytes, cfg, index, depth)
 }
 
 // delegatingHostImport wraps a provider sub-Instance's exported func as a host
@@ -1027,11 +1425,10 @@ func instantiateNestedInstances(ctx context.Context, r wazy.Runtime, comp *binar
 // (translateResourceFD + the importer's resolver), so a crossing resource handle
 // is minted/looked-up in the importer's own table under its own index --
 // consistent with the importer's resource.drop, and with per-instance handle
-// numbering. Inside, own<R>/borrow<R> args arrive as reps (the importer wrapper
-// already reduced its handle) and are re-minted in the PROVIDER's table for the
-// provider call; own/borrow results (provider handles) are reduced back to reps
-// for the importer wrapper. Non-resource params pass straight through -- the
-// fused-adapter (char roundtrip) case leaves the signature unchanged.
+// numbering. Owned args keep their caller handles until lowering into the
+// provider has reserved all handles. Borrowed args arrive as representations
+// and acquire a scoped handle when the provider needs one. Provider result
+// handles are reduced back to representations for the importer wrapper.
 //
 // hasBorrowParam is computed once here (a paramDescs walk), not per call: a
 // cross-instance borrow<R> param needs a call-scoped mint (Phase 3, docs/
@@ -1044,14 +1441,33 @@ func instantiateNestedInstances(ctx context.Context, r wazy.Runtime, comp *binar
 // (scope stays nil; repToProviderHandle then takes its unscoped NewBorrow
 // fallback, unreachable here since no BorrowDesc param exists to trigger it).
 func delegatingHostImport(sub *Instance, exportName string, be *boundExport, provToImp func(uint32) (uint32, bool)) *hostImport {
-	fd, importerResolve := translateResourceFD(be.fd, sub.resolve, provToImp)
+	if be.home != nil {
+		sub = be.home
+	}
+	fd, importerResolve := translateResourceFD(be.fd, be.resolve, provToImp)
 	paramDescs := be.paramTypes
 	resDescs := resultDescs(be)
 	hasBorrowParam := false
+	plainSync := !be.asyncCallback && !be.stackful
 	for _, d := range paramDescs {
-		if _, ok := d.(binary.BorrowDesc); ok {
+		if typeContainsHandle(d, be.resolve, 0, borrowedResource) {
 			hasBorrowParam = true
+			plainSync = false
 			break
+		}
+		if plainSync && typeContainsResource(d, be.resolve, 0) {
+			plainSync = false
+		}
+	}
+	if plainSync && (!be.hasResult || !typeContainsResource(be.resultType, be.resolve, 0)) {
+		// A synchronous invocation only reads its parameters. With no handles
+		// to translate, the delegate can use the lifted values directly.
+		return &hostImport{
+			fn: func(ctx context.Context, args []abi.Value) ([]abi.Value, error) {
+				return sub.invoke(ctx, be, exportName, args)
+			},
+			customFD:      &fd,
+			customResolve: importerResolve,
 		}
 	}
 	return &hostImport{
@@ -1060,16 +1476,9 @@ func delegatingHostImport(sub *Instance, exportName string, be *boundExport, pro
 			if hasBorrowParam {
 				scope = &task{inst: sub}
 			}
-			in := make([]abi.Value, len(args))
-			for i, a := range args {
-				var err error
-				if i < len(paramDescs) {
-					a, err = repToProviderHandle(sub, paramDescs[i], a, scope)
-					if err != nil {
-						return nil, err
-					}
-				}
-				in[i] = a
+			in, err := mapArgsToProvider(sub, paramDescs, be.resolve, args, scope)
+			if err != nil {
+				return nil, err
 			}
 			out, err := sub.invoke(ctx, be, exportName, in)
 			if err != nil {
@@ -1084,7 +1493,7 @@ func delegatingHostImport(sub *Instance, exportName string, be *boundExport, pro
 			}
 			for i := range out {
 				if i < len(resDescs) {
-					if out[i], err = providerHandleToRep(sub, resDescs[i], out[i]); err != nil {
+					if out[i], err = providerResultToImport(sub, be, resDescs[i], out[i]); err != nil {
 						return nil, err
 					}
 				}
@@ -1113,35 +1522,21 @@ func delegatingHostImport(sub *Instance, exportName string, be *boundExport, pro
 // non-promoted callback-caller's own nested drive) keeps using hi.fn
 // unchanged.
 func startDelegatedFromBlocker(ctx context.Context, blk taskBlocker, tgt *guestAsyncTarget, args []abi.Value) ([]abi.Value, error) {
+	ctx = resumableTaskContext(ctx, blk.ownerTask())
 	sub, be, exportName := tgt.sub, tgt.be, tgt.exportName
-	paramDescs := be.paramTypes
+	if be.home != nil {
+		sub = be.home
+	}
+	if be.home != nil {
+		sub = be.home
+	}
 	resDescs := resultDescs(be)
-	hasBorrowParam := false
-	for _, d := range paramDescs {
-		if _, ok := d.(binary.BorrowDesc); ok {
-			hasBorrowParam = true
-			break
-		}
-	}
-	var scope *task
-	if hasBorrowParam {
-		scope = &task{inst: sub}
-	}
-	in := make([]abi.Value, len(args))
-	for i, a := range args {
-		var err error
-		if i < len(paramDescs) {
-			a, err = repToProviderHandle(sub, paramDescs[i], a, scope)
-			if err != nil {
-				return nil, err
-			}
-		}
-		in[i] = a
-	}
 
 	var resolved bool
 	var res []abi.Value
-	onStart := func(*task) ([]abi.Value, error) { return in, nil }
+	onStart := func(callee *task) ([]abi.Value, error) {
+		return mapArgsToProvider(sub, be.paramTypes, be.resolve, args, callee)
+	}
 	onResolve := func(vals []abi.Value, cancelled bool) error {
 		// cancelled can't be true here: nothing requests cancellation of an
 		// anonymous sync-lower subtask (there is no handle to cancel it by).
@@ -1152,17 +1547,14 @@ func startDelegatedFromBlocker(ctx context.Context, blk taskBlocker, tgt *guestA
 		return nil, err
 	}
 	if !resolved {
-		blk.block(func() bool { return resolved }, false) // non-cancellable, per ~2275
+		blk.block(blockCondition{ready: func() bool { return resolved }, callback: ctx}, false) // non-cancellable, per ~2275
 	}
 
-	if scope != nil && scope.numBorrows > 0 {
-		return nil, fmt.Errorf("component/instance: %s: borrow handles still remain at the end of the call (%d still held)", exportName, scope.numBorrows)
-	}
 	out := make([]abi.Value, len(res))
 	for i, v := range res {
 		if i < len(resDescs) {
 			var err error
-			if v, err = providerHandleToRep(sub, resDescs[i], v); err != nil {
+			if v, err = providerResultToImport(sub, be, resDescs[i], v); err != nil {
 				return nil, err
 			}
 		}
@@ -1184,7 +1576,7 @@ func startDelegatedFromBlocker(ctx context.Context, blk taskBlocker, tgt *guestA
 // may be bound under several names. Keying by index removes both hazards.
 //
 // The index is static per component, so this is component-constant exactly
-// like canonGroupKey and graphEmptyImportKey: the shim bytes that embed it
+// like canonGroupKey: the shim bytes that embed it
 // stay byte-identical across instantiations and keep hitting the CompileCache
 // (OPTIMIZATIONS.md CM10). The "wazy:" prefix cannot collide with a real
 // core:name from a component binary that wit-component or componentize-py
@@ -1214,49 +1606,6 @@ var coreInstanceKeyCache = func() [coreInstanceKeyCacheSize]string {
 	}
 	return out
 }()
-
-// argImportName is the module name a core module actually spells an import
-// from the instance bound under the "with" name argName. It is argName
-// verbatim, except that "" maps to emptyNameTarget: wazy's decoder rejects an
-// empty core import module name outright, so such an import was rewritten to
-// that stable key before the module was ever decoded (see graphEmptyImportKey
-// and importrewrite.go).
-func argImportName(argName, emptyNameTarget string) string {
-	if argName == "" {
-		return emptyNameTarget
-	}
-	return argName
-}
-
-// groupNamesForGraph is the list of consumer-declared "with" names core
-// instance k is passed under, with a "" name mapped to emptyNameTarget (see
-// importrewrite.go: the decoder rejects an empty core import module name, so
-// the guest's bytes were rewritten to that stable key and neededTypes is
-// keyed by it). These are the module names a real core module spells its
-// imports of this group with, hence the neededTypes lookup keys -- see
-// lookupCoreFuncSig. Identity is coreInstanceKey, never one of these.
-func groupNamesForGraph(refNames []string, emptyNameTarget string) []string {
-	rewrite := false
-	for _, n := range refNames {
-		if n == "" {
-			rewrite = true
-			break
-		}
-	}
-	if !rewrite {
-		// The overwhelmingly common case: no copy, so the per-core-instance
-		// loop stays allocation-free.
-		return refNames
-	}
-	out := make([]string, 0, len(refNames))
-	for _, n := range refNames {
-		if n == "" {
-			n = emptyNameTarget
-		}
-		out = append(out, n)
-	}
-	return out
-}
 
 // moduleKeyForGraph is the name core instance k is registered under in the
 // graph-wide FALLBACK resolver (and the one used in diagnostics): its first
@@ -1304,45 +1653,52 @@ func quoteNames(names []string) string {
 	}
 }
 
-// discoverNeededFuncTypes decodes every embedded core module (applying the
-// empty-import-name rewrite first, since wazy's own decoder rejects an empty
-// import module name outright) and records the core-level signature of every
-// func it imports, keyed by (module name, field name). See this file's package
-// doc (step 5) for why this is the only available source of truth for a lowered
-// import's core-level type.
-//
-// It decodes ONLY -- no native codegen. An import's module/field/type index is
-// present in the decoded structure directly, so the full compile this used to
-// do here was pure waste: every embedded core module got compiled twice per
-// instantiation (once as a throwaway just to read imports, once for real in the
-// loop below). Reading TypeSection by the import's own type index, with an
-// explicit bounds check, also sidesteps buildFunctionDefinitions (only safe
-// after validation, which a decode-only pass skips). The real, single compile
-// -- cache-aware -- still happens in instantiateCoreModuleCacheable.
-func discoverNeededFuncTypes(r wazy.Runtime, comp *binary.Component, componentBytes []byte, emptyNameTarget string) (map[string]map[string]coreFuncSig, [][]byte, error) {
+func graphPlanUsesLocalModules(comp *binary.Component) bool {
+	for _, entry := range comp.CoreModuleSpace {
+		switch entry.Kind {
+		case binary.CoreModuleFromDefinition, binary.CoreModuleFromExport:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// compileGraphModules records the core signatures synthetic modules must
+// provide. Inspect the compiled modules after runtime source transforms, then
+// instantiate those same modules using the graph's import resolver.
+func compileGraphModules(ctx context.Context, r wazy.Runtime, comp *binary.Component, componentBytes []byte, cfg *config) (map[string]map[string]coreFuncSig, []wazy.CompiledModule, error) {
 	out := make(map[string]map[string]coreFuncSig)
-	// rewritten[i] is core module i's bytes after coreModuleBytes + the empty-
-	// import-name rewrite -- the exact bytes the main instantiation loop needs,
-	// captured here (the rewrite already happens for discovery) so the loop
-	// reuses them instead of re-slicing and re-rewriting every instantiation.
-	rewritten := make([][]byte, len(comp.CoreModules))
-	for i, cm := range comp.CoreModules {
-		coreBytes, err := coreModuleBytes(cm, componentBytes)
+	count := len(comp.CoreModuleSpace)
+	if count == 0 {
+		count = len(comp.CoreModules)
+	}
+	modules := make([]wazy.CompiledModule, count)
+	needed := make([]bool, count)
+	for _, coreInstance := range comp.CoreInstances {
+		if coreInstance.Kind == 0x00 && int(coreInstance.ModuleIdx) < len(needed) {
+			needed[coreInstance.ModuleIdx] = true
+		}
+	}
+	inspected := make(map[*compileEntry]struct{}, count)
+	for i := range count {
+		if !needed[i] {
+			continue
+		}
+		source, err := resolveCoreModuleValueBytes(comp, componentBytes, cfg, uint32(i), 0)
 		if err != nil {
 			return nil, nil, err
 		}
-		if emptyNameTarget != "" {
-			coreBytes, _, err = rewriteEmptyImportModuleName(coreBytes, emptyNameTarget)
-			if err != nil {
-				return nil, nil, fmt.Errorf("component/instance: core module %d: %w", i, err)
-			}
-		}
-		rewritten[i] = coreBytes
-		imports, err := r.InspectModuleImports(context.Background(), coreBytes)
+		entry, err := cfg.compileCache.getOrCompile(ctx, r, source)
 		if err != nil {
-			return nil, nil, fmt.Errorf("component/instance: core module %d: discover import types: %w", i, err)
+			return nil, nil, fmt.Errorf("component/instance: core module %d: compile: %w", i, err)
 		}
-		for _, imp := range imports {
+		modules[i] = entry.mod
+		if _, ok := inspected[entry]; ok {
+			continue
+		}
+		inspected[entry] = struct{}{}
+		for _, imp := range entry.mod.FunctionImports() {
 			if out[imp.Module] == nil {
 				out[imp.Module] = make(map[string]coreFuncSig)
 			}
@@ -1352,7 +1708,300 @@ func discoverNeededFuncTypes(r wazy.Runtime, comp *binary.Component, componentBy
 			}
 		}
 	}
-	return out, rewritten, nil
+	return out, modules, nil
+}
+
+func resolveCoreModuleValueBytes(comp *binary.Component, componentBytes []byte, cfg *config, index uint32, depth int) ([]byte, error) {
+	if depth >= 64 {
+		return nil, fmt.Errorf("component/instance: core module index %d resolution exceeds depth 64", index)
+	}
+	if len(comp.CoreModuleSpace) == 0 {
+		if int(index) >= len(comp.CoreModules) {
+			return nil, fmt.Errorf("component/instance: core module index %d out of range of %d definitions", index, len(comp.CoreModules))
+		}
+		return coreModuleBytes(comp.CoreModules[index], componentBytes)
+	}
+	if int(index) >= len(comp.CoreModuleSpace) {
+		return nil, fmt.Errorf("component/instance: core module index %d out of range of %d values", index, len(comp.CoreModuleSpace))
+	}
+	entry := comp.CoreModuleSpace[index]
+	switch entry.Kind {
+	case binary.CoreModuleFromDefinition:
+		if int(entry.Index) >= len(comp.CoreModules) {
+			return nil, fmt.Errorf("component/instance: core module definition %d out of range", entry.Index)
+		}
+		return coreModuleBytes(comp.CoreModules[entry.Index], componentBytes)
+	case binary.CoreModuleFromAlias:
+		if int(entry.Index) >= len(comp.Aliases) {
+			return nil, fmt.Errorf("component/instance: core module alias %d out of range", entry.Index)
+		}
+		alias := comp.Aliases[entry.Index]
+		if alias.TargetKind == 0x02 {
+			if alias.OuterCount == 0 {
+				return resolveCoreModuleValueBytes(comp, componentBytes, cfg, alias.OuterIndex, depth+1)
+			}
+			return resolveOuterCoreModule(cfg, alias, depth+1)
+		}
+		return resolveInstanceCoreModuleValue(comp, cfg, alias.InstanceIdx, alias.Name, depth+1)
+	case binary.CoreModuleFromExport:
+		if int(entry.Index) >= len(comp.Exports) {
+			return nil, fmt.Errorf("component/instance: core module export %d out of range", entry.Index)
+		}
+		return resolveCoreModuleValueBytes(comp, componentBytes, cfg, comp.Exports[entry.Index].ExternIndex, depth+1)
+	case binary.CoreModuleFromImport:
+		if int(entry.Index) >= len(comp.Imports) {
+			return nil, fmt.Errorf("component/instance: core module import %d out of range", entry.Index)
+		}
+		imported := comp.Imports[entry.Index]
+		moduleBytes, ok := cfg.hostCoreModule(imported, "")
+		if !ok {
+			return nil, fmt.Errorf("component/instance: no host core module registered for %q", imported.Name)
+		}
+		return moduleBytes, nil
+	default:
+		return nil, fmt.Errorf("component/instance: core module index %d has unknown source kind %d", index, entry.Kind)
+	}
+}
+
+func resolveInstanceCoreModuleValue(comp *binary.Component, cfg *config, index uint32, name string, depth int) ([]byte, error) {
+	if module, ok, err := resolveExportedCoreModuleValue(comp, cfg, index, name, depth); ok || err != nil {
+		return module, err
+	}
+	iface, err := importedInterface(comp, index)
+	if err != nil {
+		return nil, fmt.Errorf("component/instance: core module alias %q: %w", name, err)
+	}
+	module, ok := cfg.hostCoreModule(iface, name)
+	if !ok {
+		return nil, fmt.Errorf("component/instance: no host core module registered for %q %q", iface.Name, name)
+	}
+	return module, nil
+}
+
+func (cfg *config) enclosingScope(count uint32) *componentScope {
+	scope := cfg.outerScope
+	for level := uint32(1); level < count && scope != nil; level++ {
+		scope = scope.cfg.outerScope
+	}
+	return scope
+}
+
+func resolveOuterCoreModule(cfg *config, alias binary.AliasDef, depth int) ([]byte, error) {
+	scope := cfg.enclosingScope(alias.OuterCount)
+	if scope == nil {
+		return nil, fmt.Errorf("component/instance: outer core module %d at depth %d is unavailable", alias.OuterIndex, alias.OuterCount)
+	}
+	return resolveCoreModuleValueBytes(scope.comp, scope.comp.Bytes, scope.cfg, alias.OuterIndex, depth)
+}
+
+func resolveComponentValue(comp *binary.Component, cfg *config, instances map[int]*Instance, index uint32, depth int) (componentValue, error) {
+	if depth >= 64 {
+		return componentValue{}, fmt.Errorf("component/instance: component value resolution exceeds depth 64")
+	}
+	if definition, ok := comp.ResolveComponentDefinition(index); ok {
+		return componentValue{definition: definition, outer: &componentScope{comp: comp, cfg: cfg}}, nil
+	}
+	if imported, ok := comp.ResolveComponentImport(index); ok {
+		if value, found := cfg.componentImports[imported.Name]; found {
+			return value, nil
+		}
+	}
+	if count, outerIndex, ok := comp.ResolveOuterComponentAlias(index); ok {
+		if scope := cfg.enclosingScope(count); scope != nil {
+			return resolveComponentValue(scope.comp, scope.cfg, nil, outerIndex, depth+1)
+		}
+	}
+	if sourceIdx, name, ok := comp.ResolveComponentAlias(index); ok {
+		if source := instances[int(sourceIdx)]; source != nil {
+			if value, found := source.componentExports[name]; found {
+				return value, nil
+			}
+		}
+		if localIdx, ok := componentInstanceDef(comp, sourceIdx); ok && localIdx < len(comp.Instances) {
+			inst := comp.Instances[localIdx]
+			if inst.Kind == 0x00 {
+				child, childCfg, err := staticInstanceScope(comp, cfg, inst, depth+1)
+				if err != nil {
+					return componentValue{}, err
+				}
+				for _, exported := range child.Exports {
+					if exported.Name == name && exported.ExternType == 0x04 {
+						return resolveComponentValue(child, childCfg, nil, exported.ExternIndex, depth+1)
+					}
+				}
+			}
+		}
+	}
+	return componentValue{}, fmt.Errorf("component/instance: component value %d is unavailable", index)
+}
+
+// resolveExportedCoreModuleValue follows a core-module alias through a local
+// component instance to the immutable module definition exported by its child.
+// The module is instantiated only at the eventual use site, preserving state
+// isolation across repeated component instantiations.
+func resolveExportedCoreModuleValue(comp *binary.Component, cfg *config, instanceIdx uint32, name string, depth int) ([]byte, bool, error) {
+	if depth >= 64 {
+		return nil, true, fmt.Errorf("component/instance: exported core module resolution exceeds depth 64")
+	}
+	localIdx, ok := componentInstanceDef(comp, instanceIdx)
+	if !ok || localIdx >= len(comp.Instances) {
+		if target, cfg, idx, ok, err := staticInstanceAliasTarget(comp, cfg, instanceIdx, depth+1); ok || err != nil {
+			if err != nil {
+				return nil, true, err
+			}
+			module, err := resolveInstanceCoreModuleValue(target, cfg, idx, name, depth+1)
+			return module, true, err
+		}
+		return nil, false, nil
+	}
+	inst := comp.Instances[localIdx]
+	if inst.Kind == 0x01 {
+		for _, exported := range inst.Exports {
+			if exported.Name == name && exported.Sort == 0x00 && exported.CoreSort == 0x11 {
+				module, err := resolveCoreModuleValueBytes(comp, comp.Bytes, cfg, exported.SortIdx, depth+1)
+				return module, true, err
+			}
+		}
+		return nil, true, fmt.Errorf("component/instance: inline instance %d has no core module export %q", instanceIdx, name)
+	}
+	if inst.Kind != 0x00 {
+		return nil, false, nil
+	}
+	child, childCfg, err := staticInstanceScope(comp, cfg, inst, depth+1)
+	if err != nil {
+		return nil, true, err
+	}
+	for _, exported := range child.Exports {
+		if exported.Name != name || exported.ExternType != 0x00 || exported.CoreSort != 0x11 {
+			continue
+		}
+		moduleBytes, err := resolveCoreModuleValueBytes(child, child.Bytes, childCfg, exported.ExternIndex, depth+1)
+		return moduleBytes, true, err
+	}
+	return nil, true, fmt.Errorf("component/instance: component instance %d has no core module export %q", instanceIdx, name)
+}
+
+// staticInstanceAliasTarget follows an instance alias to the section that
+// defines the export, with that component's own argument bindings.
+func staticInstanceAliasTarget(comp *binary.Component, cfg *config, index uint32, depth int) (*binary.Component, *config, uint32, bool, error) {
+	if depth >= 64 {
+		return nil, nil, 0, false, fmt.Errorf("component/instance: instance alias resolution exceeds depth 64")
+	}
+	if uint64(index) >= uint64(len(comp.ComponentInstanceSpace)) {
+		return nil, nil, 0, false, nil
+	}
+	entry := comp.ComponentInstanceSpace[index]
+	if entry.Kind == binary.ComponentInstanceFromExport {
+		if uint64(entry.Export) >= uint64(len(comp.Exports)) {
+			return nil, nil, 0, false, nil
+		}
+		return staticInstanceAliasTarget(comp, cfg, comp.Exports[entry.Export].ExternIndex, depth+1)
+	}
+	if entry.Kind != binary.ComponentInstanceFromAlias || uint64(entry.Alias) >= uint64(len(comp.Aliases)) {
+		return nil, nil, 0, false, nil
+	}
+	alias := comp.Aliases[entry.Alias]
+	if alias.Sort != 0x05 || alias.TargetKind != 0x00 {
+		return nil, nil, 0, false, nil
+	}
+	source := alias.InstanceIdx
+	for hops := depth; hops < 64; hops++ {
+		local, ok := componentInstanceDef(comp, source)
+		if ok {
+			inst := comp.Instances[local]
+			if inst.Kind == 0x01 {
+				for _, exp := range inst.Exports {
+					if exp.Name == alias.Name && exp.Sort == 0x05 {
+						return comp, cfg, exp.SortIdx, true, nil
+					}
+				}
+				break
+			}
+			if inst.Kind == 0x00 {
+				child, childCfg, err := staticInstanceScope(comp, cfg, inst, hops+1)
+				if err != nil {
+					return nil, nil, 0, false, err
+				}
+				for _, exp := range child.Exports {
+					if exp.Name == alias.Name && exp.ExternType == 0x05 {
+						return child, childCfg, exp.ExternIndex, true, nil
+					}
+				}
+			}
+			break
+		}
+		next, nextCfg, nextIndex, found, err := staticInstanceAliasTarget(comp, cfg, source, hops+1)
+		if err != nil || !found {
+			return nil, nil, 0, false, err
+		}
+		comp, cfg, source = next, nextCfg, nextIndex
+	}
+	return nil, nil, 0, false, nil
+}
+
+// staticInstanceScope resolves the arguments needed to follow module and
+// component exports before any guest code is instantiated.
+func staticInstanceScope(comp *binary.Component, cfg *config, inst binary.Instance, depth int) (*binary.Component, *config, error) {
+	value, err := resolveComponentValue(comp, cfg, nil, inst.ComponentIdx, depth)
+	if err != nil {
+		return nil, nil, err
+	}
+	child := value.definition
+	childCfg := &config{coreModules: map[importKey][]byte{}, componentImports: map[string]componentValue{}, outerScope: value.outer}
+	for _, arg := range inst.Args {
+		switch arg.Sort {
+		case 0x00:
+			if arg.CoreSort == 0x11 {
+				moduleBytes, err := resolveCoreModuleValueBytes(comp, comp.Bytes, cfg, arg.SortIdx, depth+1)
+				if err != nil {
+					return nil, nil, err
+				}
+				childCfg.coreModules[mkImportKey(arg.Name, "")] = moduleBytes
+			}
+		case 0x04:
+			provided, err := resolveComponentValue(comp, cfg, nil, arg.SortIdx, depth+1)
+			if err != nil {
+				return nil, nil, err
+			}
+			childCfg.componentImports[arg.Name] = provided
+		case 0x05:
+			if err := forwardInstanceCoreModules(comp, cfg, child, childCfg, arg, nil, depth); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return child, childCfg, nil
+}
+
+func forwardInstanceCoreModules(comp *binary.Component, cfg *config, child *binary.Component, childCfg *config, arg binary.InstantiateArg, source *Instance, depth int) error {
+	for _, imported := range child.Imports {
+		if imported.Name != arg.Name || imported.ExternType != 0x05 {
+			continue
+		}
+		desc, err := child.ResolveType(imported.ExternIndex)
+		if err != nil {
+			return err
+		}
+		iface, ok := desc.(binary.InstanceDesc)
+		if !ok {
+			break
+		}
+		for member := range iface.CoreModules {
+			var module []byte
+			if source != nil {
+				module = source.coreModules[member]
+			}
+			if module == nil {
+				module, err = resolveInstanceCoreModuleValue(comp, cfg, arg.SortIdx, member, depth+1)
+				if err != nil {
+					return err
+				}
+			}
+			childCfg.coreModules[mkImportKey(arg.Name, member)] = module
+		}
+		break
+	}
+	return nil
 }
 
 // resolveInlineExportItem resolves one CoreInlineExport entry (func, table,
@@ -1376,7 +2025,7 @@ func discoverNeededFuncTypes(r wazy.Runtime, comp *binary.Component, componentBy
 // coreInstanceKey's doc).
 func resolveInlineExportItem(
 	ctx context.Context, r wazy.Runtime, comp *binary.Component, cfg *config, resources *handleTable, in *Instance,
-	e binary.CoreInlineExport, coreMemSpace, coreTableSpace, coreGlobalSpace []aliasTarget, instMods map[int]api.Module,
+	e binary.CoreInlineExport, coreMemSpace, coreTableSpace, coreGlobalSpace, coreTagSpace []aliasTarget, instMods map[int]api.Module,
 	neededTypes map[string]map[string]coreFuncSig, groupNames []string, nextPrivateName func() string,
 	coreFuncTarget func(int) (api.Module, string, error), coreMemTarget func(int) (api.Module, error),
 	coreTableTarget func(int) (api.Module, string, error),
@@ -1465,12 +2114,52 @@ func resolveInlineExportItem(
 		if g == nil {
 			return shimItem{}, "", nil, fmt.Errorf("inline export %q: core instance %d has no exported global %q", e.Name, at.instIdx, at.name)
 		}
-		_, mutable := g.(api.MutableGlobal)
+		mutable := false
+		if metadata, ok := g.(interface{ Mutable() bool }); ok {
+			mutable = metadata.Mutable()
+		}
 		return shimItem{Sort: shimSortGlobal, FromModule: coreInstanceKey(int(at.instIdx)), FromName: at.name, ExportName: e.Name, GlobalType: g.Type(), GlobalMutable: mutable}, "", nil, nil
 
+	case 0x04: // tag
+		if int(e.CoreSortIdx) >= len(coreTagSpace) {
+			return shimItem{}, "", nil, fmt.Errorf("inline export %q references core tag %d, out of range of the %d-entry core tag index space", e.Name, e.CoreSortIdx, len(coreTagSpace))
+		}
+		at := coreTagSpace[e.CoreSortIdx]
+		mod, ok := instMods[int(at.instIdx)]
+		if !ok {
+			return shimItem{}, "", nil, fmt.Errorf("inline export %q: core tag %d targets core instance %d, which was not instantiated", e.Name, e.CoreSortIdx, at.instIdx)
+		}
+		tag := api.ExportedTag(mod, at.name)
+		if tag == nil {
+			return shimItem{}, "", nil, fmt.Errorf("inline export %q: core instance %d has no exported tag %q", e.Name, at.instIdx, at.name)
+		}
+		return shimItem{Sort: shimSortTag, FromModule: coreInstanceKey(int(at.instIdx)), FromName: at.name, ExportName: e.Name, TagParams: tag.ParamTypes()}, "", nil, nil
+
 	default:
-		return shimItem{}, "", nil, fmt.Errorf("inline export %q has unsupported core:sort %#x; only func (0x00), table (0x01), memory (0x02), and global (0x03) are supported by the graph engine", e.Name, e.Sort)
+		return shimItem{}, "", nil, fmt.Errorf("inline export %q has unsupported core:sort %#x", e.Name, e.Sort)
 	}
+}
+
+// A core caller cannot re-enter its own lifted component. Bind the declared
+// ABI at instantiation so the trap only occurs if the lowering is called.
+func localLiftLowering(in *Instance, comp *binary.Component, canon binary.Canon) (hostFuncDef, error) {
+	paramKinds, resultKinds, err := comp.LoweredCoreTypeNames(canon)
+	if err != nil {
+		return hostFuncDef{}, err
+	}
+	params, err := toApiValueTypes(paramKinds)
+	if err != nil {
+		return hostFuncDef{}, err
+	}
+	results, err := toApiValueTypes(resultKinds)
+	if err != nil {
+		return hostFuncDef{}, err
+	}
+	fn := api.GoModuleFunc(func(context.Context, api.Module, []uint64) {
+		requireMayLeave(in, "canon lower")
+		panic(fmt.Errorf("component/instance: canon lower: wasm trap: cannot enter component instance"))
+	})
+	return hostFuncDef{fn: fn, params: params, results: results}, nil
 }
 
 // buildCanonHostModule builds a fresh, uniquely-named single-func Go host
@@ -1508,7 +2197,11 @@ func computeCanonHostFunc(
 		if int(fi) >= len(comp.ComponentFuncSpace) {
 			return hostFuncDef{}, "", fmt.Errorf("lower func index %d out of range of the component func index space", fi)
 		}
-		fe := comp.ComponentFuncSpace[fi]
+		fe := comp.ComponentFuncSpace[comp.LocalFunctionOrigin(fi)]
+		if fe.Kind == binary.ComponentFuncFromCanonLift {
+			def, err := localLiftLowering(in, comp, canon)
+			return def, "", err
+		}
 
 		// isAsyncLower is CanonOpt kind 0x06 (async), the lower side of the
 		// same bit bindFuncExportGraph checks for a lift (isAsyncLift):
@@ -1526,6 +2219,7 @@ func computeCanonHostFunc(
 		}
 
 		var iface, fname string
+		var declaredImport binary.Import
 		var hi *hostImport // pre-built below for a deferred-sibling lower; nil otherwise (looked up from cfg.imports)
 		switch fe.Kind {
 		case binary.ComponentFuncFromImport:
@@ -1538,6 +2232,7 @@ func computeCanonHostFunc(
 			}
 			// A top-level func import is keyed by its own name (no interface).
 			iface, fname = im.Name, ""
+			declaredImport = im
 		case binary.ComponentFuncFromAlias:
 			al := comp.Aliases[fe.Alias]
 			if al.Sort != 0x01 || al.TargetKind != 0x00 {
@@ -1547,14 +2242,14 @@ func computeCanonHostFunc(
 			// component instance index space (an instance export interleaved
 			// between two definitions shifts the later one -- see
 			// componentInstanceDef); anything else is an imported instance,
-			// handled by importInterfaceName below.
+			// handled by importedInterface below.
 			localIdx, isLocal := componentInstanceDef(comp, al.InstanceIdx)
 			if isLocal {
 				// A canon lower wired directly into the outer component's
 				// own core-instance graph, referencing a LOCALLY nested
 				// component instantiate's export -- trap-on-reenter.wast's
 				// shape. That sibling may not be instantiated yet (this
-				// core-instance loop runs before instantiateNestedInstances
+				// core-instance loop runs before linkNestedGraph
 				// does, see instantiateGraph's doc), so its live
 				// *Instance/*boundExport aren't available here -- only its
 				// static shape is, which is all THIS bind-time step needs
@@ -1590,13 +2285,15 @@ func computeCanonHostFunc(
 				iface, fname = fmt.Sprintf("component-instance-%d", al.InstanceIdx), al.Name
 				break
 			}
-			var ierr error
-			if iface, ierr = importInterfaceName(comp, al.InstanceIdx); ierr != nil {
+			im, ierr := importedInterface(comp, al.InstanceIdx)
+			if ierr != nil {
 				return hostFuncDef{}, "", ierr
 			}
-			fname = al.Name
+			iface, fname = im.Name, al.Name
+			declaredImport = im
+			hi = cfg.hostInterfaceFunc(im, fname)
 		default:
-			return hostFuncDef{}, "", fmt.Errorf("lowers a lifted (exported) func rather than an import; unsupported")
+			return hostFuncDef{}, "", fmt.Errorf("lower func index %d: unsupported function source %d", fi, fe.Kind)
 		}
 		wasiCall = iface + "." + fname
 		if hi == nil {
@@ -1604,17 +2301,37 @@ func computeCanonHostFunc(
 		}
 
 		if hi != nil {
+			if hi.declared {
+				fd, err := comp.DeclaredFunctionType(fi, func(resource binary.DeclaredResource) (uint32, bool) {
+					if resource.Name != "" {
+						owner := resource.Interface
+						if owner.Name == "" {
+							owner = declaredImport
+						}
+						return cfg.hostResourceTag(owner, resource.Name)
+					}
+					return resourceTag(comp, cfg, resource.TypeIndex), true
+				})
+				if err != nil {
+					return hostFuncDef{}, "", fmt.Errorf("import %q func %q: %w", iface, fname, err)
+				}
+				bound := *hi
+				if err := bound.bindTypedSignature(fd, nil, isAsyncLower); err != nil {
+					return hostFuncDef{}, "", fmt.Errorf("import %q func %q: %w", iface, fname, err)
+				}
+				bound.customFD = &fd
+				hi = &bound
+			}
 			// A sync-registered (WithImport) or async-registered
 			// (WithAsyncImport) import may only back a lower that agrees --
-			// see WithAsyncImport's doc. hi.fn/hi.asyncFn are mutually
-			// exclusive (set by exactly one of the two registration Options).
+			// Two-mode registrations supply both handlers.
 			// A composition delegate (hi.asyncTarget != nil, Phase 3 §3.1)
 			// satisfies an async lower too -- it routes to the sibling's
 			// export as a guestTask instead of a Go AsyncHostFunc.
 			if isAsyncLower && hi.asyncFn == nil && hi.asyncTarget == nil {
 				return hostFuncDef{}, "", fmt.Errorf("import %q func %q is lowered with the async option, but was registered via WithImport; register it with WithAsyncImport instead", iface, fname)
 			}
-			if !isAsyncLower && hi.fn == nil {
+			if !isAsyncLower && hi.fn == nil && hi.instanceFn == nil {
 				return hostFuncDef{}, "", fmt.Errorf("import %q func %q is lowered synchronously, but was registered via WithAsyncImport; register it with WithImport instead", iface, fname)
 			}
 
@@ -1636,14 +2353,17 @@ func computeCanonHostFunc(
 			// known, right after resolving cfg.pendingDelegates.
 			if !isAsyncLower && hi.asyncTarget != nil && hi.asyncTarget.be != nil && (hi.asyncTarget.be.asyncCallback || hi.asyncTarget.be.stackful) {
 				in.mayBlockSync = true
+				// Plain lifts also need a task so the lower can enforce
+				// synchronous entry rules before invoking the target.
+				in.syncTaskNeeded = true
 			}
 			var fn api.GoModuleFunction
 			var hiParams, hiResults []api.ValueType
 			var herr error
 			if isAsyncLower {
-				fn, hiParams, hiResults, herr = buildAsyncHostWrapper(in, iface, fname, hi, resources, memMod, reallocFn)
+				fn, hiParams, hiResults, herr = buildAsyncHostWrapper(in, iface, fname, hi, resources, memMod, reallocFn, canonStringEncoding(canon))
 			} else {
-				fn, hiParams, hiResults, herr = buildHostWrapper(in, iface, fname, hi, resources, memMod, reallocFn)
+				fn, hiParams, hiResults, herr = buildHostWrapper(in, iface, fname, hi, resources, memMod, reallocFn, canonStringEncoding(canon))
 			}
 			if herr != nil {
 				return hostFuncDef{}, "", herr
@@ -1657,6 +2377,7 @@ func computeCanonHostFunc(
 			}
 			trapIface, trapName := iface, fname
 			fn := api.GoModuleFunc(func(context.Context, api.Module, []uint64) {
+				requireMayLeave(in, "canon lower")
 				panic(fmt.Errorf("component/instance: WASI %s.%s not implemented (trap stub)", trapIface, trapName))
 			})
 			def = hostFuncDef{fn: fn, params: sig.params, results: sig.results}
@@ -1664,7 +2385,7 @@ func computeCanonHostFunc(
 
 	case 0x02, 0x03, 0x04, binary.CanonKindResourceDropAsync: // resource.new, resource.drop (sync/async), resource.rep
 		var rerr error
-		def, rerr = resourceCanonHostFuncGraph(comp, cfg, resources, entryName, canon)
+		def, rerr = resourceCanonHostFuncGraph(comp, cfg, in, resources, entryName, canon)
 		if rerr != nil {
 			return hostFuncDef{}, "", rerr
 		}
@@ -1685,6 +2406,12 @@ func computeCanonHostFunc(
 	case binary.CanonKindThreadSuspend:
 		def = threadSuspendHostFunc(in, canon)
 
+	case binary.CanonKindThreadResumeLater:
+		def = threadResumeLaterHostFunc(in)
+
+	case binary.CanonKindThreadSuspendThenResume:
+		def = threadSuspendThenResumeHostFunc(in, canon)
+
 	case binary.CanonKindThreadNewIndirect:
 		var terr error
 		def, terr = threadNewIndirectHostFunc(in, canon, neededTypes, groupNames, entryName, coreTableTarget)
@@ -1695,6 +2422,12 @@ func computeCanonHostFunc(
 	case binary.CanonKindThreadYieldThenResume:
 		def = threadYieldThenResumeHostFunc(in, canon)
 
+	case binary.CanonKindThreadSuspendThenPromote:
+		def = threadPromoteHostFunc(in, canon, false)
+
+	case binary.CanonKindThreadYieldThenPromote:
+		def = threadPromoteHostFunc(in, canon, true)
+
 	case binary.CanonKindTaskCancel:
 		def = taskCancelHostFuncGraph(in)
 
@@ -1703,7 +2436,11 @@ func computeCanonHostFunc(
 
 	case binary.CanonKindTaskReturn:
 		var terr error
-		def, terr = taskReturnHostFuncGraph(in, canon)
+		memory, _, err := canonMemoryAndRealloc(canon, coreMemTarget, coreFuncTarget)
+		if err != nil {
+			return hostFuncDef{}, "", err
+		}
+		def, terr = taskReturnHostFuncGraph(in, canon, memory)
 		if terr != nil {
 			return hostFuncDef{}, "", terr
 		}
@@ -1731,11 +2468,16 @@ func computeCanonHostFunc(
 	case binary.CanonKindWaitableSetNew:
 		def = waitableSetNewHostFunc(in)
 
-	case binary.CanonKindWaitableSetWait:
-		def = waitableSetWaitHostFunc(in, canon)
-
-	case binary.CanonKindWaitableSetPoll:
-		def = waitableSetPollHostFunc(in, canon)
+	case binary.CanonKindWaitableSetWait, binary.CanonKindWaitableSetPoll:
+		memory, err := coreMemTarget(int(canon.MemIdx))
+		if err != nil {
+			return hostFuncDef{}, "", err
+		}
+		if canon.Kind == binary.CanonKindWaitableSetWait {
+			def = waitableSetWaitHostFunc(in, canon, memory)
+		} else {
+			def = waitableSetPollHostFunc(in, canon, memory)
+		}
 
 	case binary.CanonKindWaitableSetDrop:
 		def = waitableSetDropHostFunc(in)
@@ -1767,14 +2509,14 @@ func computeCanonHostFunc(
 		if merr != nil {
 			return hostFuncDef{}, "", merr
 		}
-		def = errorContextNewHostFunc(in, memMod)
+		def = errorContextNewHostFunc(in, memMod, canonStringEncoding(canon))
 
 	case binary.CanonKindErrorContextDebugMessage:
 		memMod, reallocFn, merr := canonMemoryAndRealloc(canon, coreMemTarget, coreFuncTarget)
 		if merr != nil {
 			return hostFuncDef{}, "", merr
 		}
-		def = errorContextDebugMessageHostFunc(in, memMod, reallocFn)
+		def = errorContextDebugMessageHostFunc(in, memMod, reallocFn, canonStringEncoding(canon))
 
 	case binary.CanonKindErrorContextDrop:
 		def = errorContextDropHostFunc(in)
@@ -1875,6 +2617,15 @@ func canonMemoryAndRealloc(canon binary.Canon, coreMemTarget func(int) (api.Modu
 	return memMod, reallocFn, nil
 }
 
+// canonMemoryModule retains the allocator exports while selecting the named
+// memory, which need not be the provider's first memory.
+type canonMemoryModule struct {
+	api.Module
+	memory api.Memory
+}
+
+func (m canonMemoryModule) Memory() api.Memory { return m.memory }
+
 // resourceCanonHostFuncGraph is resourceCanonHostFunc's graph-engine
 // counterpart. It builds the exact same fixed-signature host func (see
 // resourceCanonHostFunc's doc), keyed by canon.TypeIdx as an opaque tag, but
@@ -1891,72 +2642,49 @@ func canonMemoryAndRealloc(canon binary.Canon, coreMemTarget func(int) (api.Modu
 // when it *can* (a resolvable type that is definitely not a resource fails
 // loud, same as resourceCanonHostFunc), and only widens the "can't resolve
 // structurally" case from a hard failure to a warning-free best effort.
-func resourceCanonHostFuncGraph(comp *binary.Component, cfg *config, resources *handleTable, name string, canon binary.Canon) (hostFuncDef, error) {
+func resourceCanonHostFuncGraph(comp *binary.Component, cfg *config, in *Instance, resources *handleTable, name string, canon binary.Canon) (hostFuncDef, error) {
 	if td, err := comp.ResolveType(canon.TypeIdx); err == nil {
 		if _, ok := td.(binary.ResourceDesc); !ok {
 			return hostFuncDef{}, fmt.Errorf("component/instance: inline export %q: canon type %d is not a resource type (got %T)", name, canon.TypeIdx, td)
 		}
 	}
-	typeIdx := effectiveResourceTypeIdx(comp, cfg, canon.TypeIdx)
-	if cfg.resCanon != nil { // composition: tag by the global id siblings agree on
-		typeIdx = cfg.resCanon(canon.TypeIdx)
+	if canon.Kind == 0x02 || canon.Kind == 0x04 {
+		def := comp.ResourceDefIndex(canon.TypeIdx)
+		td, err := comp.ResolveType(def)
+		_, resource := td.(binary.ResourceDesc)
+		local := len(comp.TypeSpace) == 0 || int(def) < len(comp.TypeSpace) && comp.TypeSpace[def].Kind == binary.TypeSpaceDef
+		if err != nil || !resource || !local {
+			return hostFuncDef{}, fmt.Errorf("component/instance: inline export %q: resource.new and resource.rep require a resource type defined by this component", name)
+		}
 	}
+	typeIdx := resourceTag(comp, cfg, canon.TypeIdx)
 
 	switch canon.Kind {
 	case 0x02: // resource.new: rep:i32 -> handle:i32
-		fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
-			rep := api.DecodeU32(stack[0])
-			stack[0] = api.EncodeU32(resources.NewOwn(typeIdx, rep))
-		})
-		return hostFuncDef{fn: fn, params: []api.ValueType{api.ValueTypeI32}, results: []api.ValueType{api.ValueTypeI32}}, nil
+		return resourceNewBuiltin(in, resources, typeIdx), nil
 
 	case 0x03, binary.CanonKindResourceDropAsync: // resource.drop (sync 0x03 / async 0x07): handle:i32 -> ()
-		fn := api.GoModuleFunc(func(ctx context.Context, _ api.Module, stack []uint64) {
-			h := api.DecodeU32(stack[0])
-			// Own/borrow dispatch BEFORE any destructor lookup (Phase 3): a
-			// borrow drop (handleTable.Drop's borrow arm) must never run the
-			// resource's dtor -- only the own arm does. Read the rep before
-			// dropping so the destructor (if any) can run against it -- an
-			// importer dropping an own<R> it received runs the DEFINER's
-			// dtor, registered on the shared table by global tag.
-			//
-			// resource.drop async (kind 0x07) decodes identically and is
-			// executed synchronously here: the pinned reference's
-			// canon_resource_drop has no async branch at all (it lifts the
-			// dtor with async_=False unconditionally) -- see
-			// docs/component-model-async-phase3-design.md §4.4.
-			own, ownErr := resources.IsOwn(typeIdx, h)
-			var dtor func(context.Context, uint32) error
-			var rep uint32
-			if ownErr == nil && own {
-				dtor = resources.dtorFor(typeIdx)
-				if dtor != nil {
-					if r, err := resources.Rep(typeIdx, h); err == nil {
-						rep = r
-					}
-				}
-			}
-			if err := resources.Drop(typeIdx, h); err != nil {
-				panic(fmt.Errorf("component/instance: resource.drop (type %d): %w", typeIdx, err))
+		fn := api.GoI32ConsumerFunc(func(ctx context.Context, handle uint32) error {
+			requireMayLeave(in, "resource.drop")
+			// For both drop forms, only an owning handle runs the definer's
+			// destructor. The reference lifts that destructor synchronously.
+			rep, dtor, err := resources.dropCanonical(typeIdx, handle)
+			if err != nil {
+				return fmt.Errorf("component/instance: resource.drop (type %d): %w", typeIdx, err)
 			}
 			if dtor != nil {
+				in.inHostCall++
+				defer func() { in.inHostCall-- }()
 				if err := dtor(ctx, rep); err != nil {
-					panic(fmt.Errorf("component/instance: resource.drop (type %d): destructor: %w", typeIdx, err))
+					return fmt.Errorf("component/instance: resource.drop (type %d): destructor: %w", typeIdx, err)
 				}
 			}
+			return nil
 		})
 		return hostFuncDef{fn: fn, params: []api.ValueType{api.ValueTypeI32}, results: nil}, nil
 
 	case 0x04: // resource.rep: handle:i32 -> rep:i32
-		fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
-			h := api.DecodeU32(stack[0])
-			rep, err := resources.Rep(typeIdx, h)
-			if err != nil {
-				panic(fmt.Errorf("component/instance: resource.rep (type %d): %w", typeIdx, err))
-			}
-			stack[0] = api.EncodeU32(rep)
-		})
-		return hostFuncDef{fn: fn, params: []api.ValueType{api.ValueTypeI32}, results: []api.ValueType{api.ValueTypeI32}}, nil
+		return resourceRepBuiltin(resources, typeIdx), nil
 
 	default:
 		return hostFuncDef{}, fmt.Errorf("component/instance: inline export %q: unsupported resource canon kind %#x", name, canon.Kind)
@@ -1970,19 +2698,20 @@ func resourceCanonHostFuncGraph(comp *binary.Component, cfg *config, resources *
 // coreFuncTarget instead of the flat (coreFuncAliases, numProducedCoreFuncs)
 // partition simpler components rely on, since the graph engine's core func
 // index space can genuinely interleave alias- and canon-produced entries.
-func bindImportExportsGraph(comp *binary.Component, componentFunc func(uint32) (bool, int, aliasTarget, error), coreFuncTarget func(int) (api.Module, string, error), resolve abi.Resolver, abiCache *CompileCache, compInstances map[int]*Instance) (map[string]*boundExport, error) {
+func bindImportExportsGraph(comp *binary.Component, cfg *config, componentFunc func(uint32) (bool, int, aliasTarget, error), coreFuncTarget func(int) (api.Module, string, error), liftMemory func(int) (api.Memory, error), resolve abi.Resolver, abiCache *CompileCache, compInstances map[int]*Instance) (map[string]*boundExport, error) {
 	exports := make(map[string]*boundExport, len(comp.Exports))
+	pathBudget := binary.DefaultDecodeLimits.MaxInputBytes
 	for _, exp := range comp.Exports {
 		switch exp.ExternType {
 		case 0x01: // func
-			be, err := bindFuncExportGraph(comp, exp.ExternIndex, componentFunc, coreFuncTarget, resolve, exp.Name, abiCache, compInstances)
+			be, err := bindFuncExportGraph(comp, cfg, exp.ExternIndex, componentFunc, coreFuncTarget, liftMemory, resolve, exp.Name, abiCache, compInstances)
 			if err != nil {
 				return nil, err
 			}
 			exports[exp.Name] = be
 
 		case 0x05: // instance
-			if err := bindInstanceExportGraph(comp, exp, componentFunc, coreFuncTarget, resolve, exports, abiCache); err != nil {
+			if err := bindInstanceExportGraph(comp, cfg, exp, componentFunc, coreFuncTarget, liftMemory, resolve, exports, abiCache, compInstances, &pathBudget, 0); err != nil {
 				return nil, err
 			}
 
@@ -1990,6 +2719,18 @@ func bindImportExportsGraph(comp *binary.Component, componentFunc func(uint32) (
 			// var-t, ...) for the WIT interface. No runtime binding -- skip,
 			// mirroring the type-import skip. Only func/instance are callable.
 			continue
+
+		case 0x02: // value exports are retained on Instance.ExportedValue.
+			continue
+
+		case 0x04: // component values are retained separately on Instance.
+			continue
+
+		case 0x00: // core module exports are retained on Instance.CoreModule.
+			if exp.CoreSort == 0x11 {
+				continue
+			}
+			return nil, fmt.Errorf("component/instance: export %q has unsupported core sort %#x", exp.Name, exp.CoreSort)
 
 		default:
 			return nil, fmt.Errorf("component/instance: export %q has extern kind %s (%#x); only func and instance exports are supported", exp.Name, api.ExternTypeName(exp.ExternType), exp.ExternType)
@@ -2000,7 +2741,20 @@ func bindImportExportsGraph(comp *binary.Component, componentFunc func(uint32) (
 
 // bindFuncExportGraph is bindFuncExport's graph-engine counterpart -- see
 // bindImportExportsGraph.
-func bindFuncExportGraph(comp *binary.Component, funcIdx uint32, componentFunc func(uint32) (bool, int, aliasTarget, error), coreFuncTarget func(int) (api.Module, string, error), resolve abi.Resolver, diagName string, abiCache *CompileCache, compInstances map[int]*Instance) (*boundExport, error) {
+func bindFuncExportGraph(comp *binary.Component, cfg *config, funcIdx uint32, componentFunc func(uint32) (bool, int, aliasTarget, error), coreFuncTarget func(int) (api.Module, string, error), liftMemory func(int) (api.Memory, error), resolve abi.Resolver, diagName string, abiCache *CompileCache, compInstances map[int]*Instance) (*boundExport, error) {
+	for {
+		target, forwarded := forwardedShimFunction(comp, compInstances, funcIdx)
+		if !forwarded || target >= funcIdx {
+			break
+		}
+		funcIdx = target
+	}
+	if imported, ok := reexportedFunctionImport(comp, funcIdx); ok {
+		bound, err := bindHostReexport(comp, cfg, funcIdx, nil, imported, "")
+		if bound != nil || err != nil {
+			return bound, err
+		}
+	}
 	isLift, liftCanonIdx, at, err := componentFunc(funcIdx)
 	if err != nil {
 		return nil, fmt.Errorf("component/instance: export %q: %w", diagName, err)
@@ -2010,47 +2764,50 @@ func bindFuncExportGraph(comp *binary.Component, funcIdx uint32, componentFunc f
 		// instantiated (the fused-adapter shape): re-expose that sub-Instance's
 		// already-bound export directly. It stays valid because the sub-Instance
 		// is held in subInstances and closed with this one.
-		if sub, ok := compInstances[int(at.instIdx)]; ok {
-			if be, ok := sub.exports[at.name]; ok {
-				// An async export's runtime state (activeTask, exclusiveHeld,
-				// ...) lives on sub, not on whatever Instance eventually
-				// calls invoke() on this re-exported boundExport -- see
-				// boundExport.home's doc. Copy (never mutate the shared be)
-				// so sub's own exports map -- and any OTHER alias chain
-				// reusing the same be -- is unaffected. Only set home when
-				// it isn't already set: a MULTI-level re-export (sub's own
-				// export was itself bound by re-exporting one of ITS
-				// children) must keep pointing at the deepest true owner.
-				//
-				// sub.syncTaskNeeded (added alongside thread.go's Stage C):
-				// a plain SYNC lift also needs home whenever sub itself binds
-				// a canon that resolves the current task at call time
-				// (task.return/context.get/set/backpressure.inc/dec/
-				// waitable-set.wait/poll, or a thread.* canon) -- invokeEntered
-				// installs the syncImplicit task on whichever Instance
-				// eventually calls it (target, sched.go's dispatch), but the
-				// host func closures backing those canons were bound to sub
-				// directly (graph.go's computeCanonHostFunc closes over sub,
-				// not whatever outer component re-exports it by alias) and
-				// read sub.activeTask -- so without this, the syncImplicit
-				// task lands on the WRONG Instance (the outer re-exporter,
-				// whose own syncTaskNeeded is unrelated) and sub.activeTask
-				// stays nil. trap-if-block-and-sync's poll-is-fine (wast:300,
-				// reached through exactly this $Tester -> alias -> $D shape)
-				// is the first suite to exercise a re-exported sync lift whose
-				// OWN instance has syncTaskNeeded=true. Gated on
-				// sub.syncTaskNeeded (not unconditional) to keep the
-				// "overwhelmingly common case" (a plain sync lift with no
-				// such canon) allocation-free, matching this doc's original
-				// intent.
-				if (be.asyncCallback || be.stackful || sub.syncTaskNeeded) && be.home == nil {
-					homeBE := *be
-					homeBE.home = sub
-					return &homeBE, nil
-				}
-				return be, nil
+		if sub, be, ok := resolveRuntimeFuncAlias(comp, compInstances, at.instIdx, at.name, 0); ok {
+			// An async export's runtime state (activeTask, exclusiveHeld,
+			// ...) lives on sub, not on whatever Instance eventually
+			// calls invoke() on this re-exported boundExport -- see
+			// boundExport.home's doc. Copy (never mutate the shared be)
+			// so sub's own exports map -- and any OTHER alias chain
+			// reusing the same be -- is unaffected. Only set home when
+			// it isn't already set: a MULTI-level re-export (sub's own
+			// export was itself bound by re-exporting one of ITS
+			// children) must keep pointing at the deepest true owner.
+			//
+			// sub.syncTaskNeeded (added alongside thread.go's Stage C):
+			// a plain SYNC lift also needs home whenever sub itself binds
+			// a canon that resolves the current task at call time
+			// (task.return/context.get/set/backpressure.inc/dec/
+			// waitable-set.wait/poll, or a thread.* canon) -- invokeEntered
+			// installs the syncImplicit task on whichever Instance
+			// eventually calls it (target, sched.go's dispatch), but the
+			// host func closures backing those canons were bound to sub
+			// directly (graph.go's computeCanonHostFunc closes over sub,
+			// not whatever outer component re-exports it by alias) and
+			// read sub.activeTask -- so without this, the syncImplicit
+			// task lands on the WRONG Instance (the outer re-exporter,
+			// whose own syncTaskNeeded is unrelated) and sub.activeTask
+			// stays nil. trap-if-block-and-sync's poll-is-fine (wast:300,
+			// reached through exactly this $Tester -> alias -> $D shape)
+			// is the first suite to exercise a re-exported sync lift whose
+			// OWN instance has syncTaskNeeded=true. Gated on
+			// sub.syncTaskNeeded (not unconditional) to keep the
+			// "overwhelmingly common case" (a plain sync lift with no
+			// such canon) allocation-free, matching this doc's original
+			// intent.
+			if (be.asyncCallback || be.stackful || sub.syncTaskNeeded || sub.mayBlockSync || be.host != nil) && be.home == nil {
+				homeBE := *be
+				homeBE.home = sub
+				return &homeBE, nil
 			}
-			return nil, fmt.Errorf("component/instance: export %q: nested component instance %d has no export %q", diagName, at.instIdx, at.name)
+			return be, nil
+		}
+		if iface, err := importedInterface(comp, at.instIdx); err == nil {
+			bound, err := bindHostReexport(comp, cfg, at.instIdx, nil, iface, at.name)
+			if bound != nil || err != nil {
+				return bound, err
+			}
 		}
 		return nil, fmt.Errorf("component/instance: export %q resolves to an imported func rather than a lift; only lifted funcs may be exported", diagName)
 	}
@@ -2060,10 +2817,16 @@ func bindFuncExportGraph(comp *binary.Component, funcIdx uint32, componentFunc f
 	// see the isAsyncLift branch below, after the core func/postReturn/
 	// realloc options (identical for both shapes) are resolved.
 	isAsyncLift := false
+	var memory api.Memory
 	for _, opt := range canon.Opts {
-		if opt.Kind == 0x06 {
+		switch opt.Kind {
+		case 0x03: // memory
+			memory, err = liftMemory(int(opt.Idx))
+			if err != nil {
+				return nil, fmt.Errorf("component/instance: export %q: memory: %w", diagName, err)
+			}
+		case 0x06: // async
 			isAsyncLift = true
-			break
 		}
 	}
 	td, err := comp.ResolveType(canon.TypeIdx)
@@ -2080,9 +2843,9 @@ func bindFuncExportGraph(comp *binary.Component, funcIdx uint32, componentFunc f
 		return nil, fmt.Errorf("component/instance: export %q lifts %w", diagName, err)
 	}
 
-	postReturnName, err := resolvePostReturnFuncGraph(canon, coreFuncTarget, mod)
+	postReturn, postReturnName, err := resolveLiftCoreFunc(canon, coreFuncTarget, 0x05)
 	if err != nil {
-		return nil, fmt.Errorf("component/instance: export %q: %w", diagName, err)
+		return nil, fmt.Errorf("component/instance: export %q: post-return %w", diagName, err)
 	}
 
 	reallocMod, reallocName, err := resolveReallocFuncGraph(canon, coreFuncTarget, mod)
@@ -2090,17 +2853,22 @@ func bindFuncExportGraph(comp *binary.Component, funcIdx uint32, componentFunc f
 		return nil, fmt.Errorf("component/instance: export %q: %w", diagName, err)
 	}
 
-	callbackName, err := resolveCallbackFuncGraph(canon, coreFuncTarget, mod)
+	callback, callbackName, err := resolveLiftCoreFunc(canon, coreFuncTarget, 0x07)
 	if err != nil {
-		return nil, fmt.Errorf("component/instance: export %q: %w", diagName, err)
+		return nil, fmt.Errorf("component/instance: export %q: callback %w", diagName, err)
 	}
 
-	be := &boundExport{mod: mod, funcName: name, fd: fd, postReturnFuncName: postReturnName, reallocFuncName: reallocName, reallocMod: reallocMod}
+	be := &boundExport{
+		mod: mod, memory: memory, encoding: canonStringEncoding(canon), funcName: name, fd: fd,
+		postReturnFn: postReturn, postReturnFuncName: postReturnName,
+		reallocFuncName: reallocName, reallocMod: reallocMod,
+	}
 	switch {
-	case isAsyncLift && callbackName != "":
+	case isAsyncLift && callback != nil:
 		be.asyncCallback = true
+		be.callbackFn = callback
 		be.callbackFuncName = callbackName
-	case isAsyncLift && callbackName == "":
+	case isAsyncLift:
 		// Async without a callback is the STACKFUL lift's async-no-callback
 		// sub-shape (docs/component-model-async-stackful-design.md §0/§9):
 		// the core func returns nothing, and results flow through the
@@ -2116,43 +2884,95 @@ func bindFuncExportGraph(comp *binary.Component, funcIdx uint32, componentFunc f
 		be.stackful = true
 	}
 	finalizeBoundExport(be, resolve, abiCache, comp, funcIdx)
+	if isAsyncLift {
+		if err := validateBoundAsyncLift(be); err != nil {
+			return nil, fmt.Errorf("component/instance: export %q: %w", diagName, err)
+		}
+	}
 	return be, nil
 }
 
-// resolvePostReturnFuncGraph is resolvePostReturnFunc's graph-engine
-// counterpart, preserving the same cross-instance safety check (a
-// post-return func must target the same core instance/module as the lift's
-// own core func) via api.Module identity rather than an instance index
-// comparison.
-func resolvePostReturnFuncGraph(canon binary.Canon, coreFuncTarget func(int) (api.Module, string, error), liftMod api.Module) (string, error) {
+// resolveRuntimeFuncAlias follows component-instance aliases that select an
+// instance exported by an already-instantiated child. Runtime instance exports
+// are stored as "instance#member" bindings on that child.
+func resolveRuntimeFuncAlias(comp *binary.Component, instances map[int]*Instance, instanceIdx uint32, name string, depth int) (*Instance, *boundExport, bool) {
+	if depth > 64 {
+		return nil, nil, false
+	}
+	if in, ok := instances[int(instanceIdx)]; ok {
+		be, ok := in.exports[name]
+		return in, be, ok
+	}
+	// Pure re-export shims are intentionally not instantiated. Follow an
+	// exported imported-instance member through the shim's instantiate arg to
+	// the real sibling value instead.
+	if localIdx, ok := componentInstanceDef(comp, instanceIdx); ok && localIdx < len(comp.Instances) {
+		inst := comp.Instances[localIdx]
+		instanceName, memberName, hasMember := strings.Cut(name, "#")
+		if hasMember && inst.Kind == 0x00 && int(inst.ComponentIdx) < len(comp.NestedComponents) {
+			nested := comp.NestedComponents[inst.ComponentIdx]
+			for _, exp := range nested.Exports {
+				if exp.ExternType != 0x05 || exp.Name != instanceName {
+					continue
+				}
+				iface, err := importedInterface(nested, exp.ExternIndex)
+				if err != nil {
+					continue
+				}
+				for _, arg := range inst.Args {
+					if arg.Sort == 0x05 && arg.Name == iface.Name {
+						return resolveRuntimeFuncAlias(comp, instances, arg.SortIdx, memberName, depth+1)
+					}
+				}
+			}
+		}
+	}
+	if uint64(instanceIdx) >= uint64(len(comp.ComponentInstanceSpace)) {
+		return nil, nil, false
+	}
+	entry := comp.ComponentInstanceSpace[instanceIdx]
+	switch entry.Kind {
+	case binary.ComponentInstanceFromExport:
+		if uint64(entry.Export) >= uint64(len(comp.Exports)) {
+			return nil, nil, false
+		}
+		return resolveRuntimeFuncAlias(comp, instances, comp.Exports[entry.Export].ExternIndex, name, depth+1)
+	case binary.ComponentInstanceFromAlias:
+		if uint64(entry.Alias) >= uint64(len(comp.Aliases)) {
+			return nil, nil, false
+		}
+		alias := comp.Aliases[entry.Alias]
+		if alias.TargetKind != 0x00 {
+			return nil, nil, false
+		}
+		return resolveRuntimeFuncAlias(comp, instances, alias.InstanceIdx, instanceExportKey(alias.Name, name), depth+1)
+	default:
+		return nil, nil, false
+	}
+}
+
+// Post-return and callback options name core functions on their own instances.
+func resolveLiftCoreFunc(canon binary.Canon, coreFuncTarget func(int) (api.Module, string, error), kind byte) (api.Function, string, error) {
 	for _, opt := range canon.Opts {
-		if opt.Kind != 0x05 { // post-return
+		if opt.Kind != kind {
 			continue
 		}
 		mod, name, err := coreFuncTarget(int(opt.Idx))
 		if err != nil {
-			return "", fmt.Errorf("post-return %w", err)
+			return nil, "", err
 		}
-		if mod != liftMod {
-			return "", fmt.Errorf("post-return core func targets a different core instance than the lift's own core func; cross-instance post-return is not supported")
+		fn := mod.ExportedFunction(name)
+		if fn == nil {
+			return nil, "", fmt.Errorf("core function %q not found", name)
 		}
-		return name, nil
+		return fn, name, nil
 	}
-	return "", nil
+	return nil, "", nil
 }
 
 // resolveReallocFuncGraph resolves the canon lift's realloc option (CanonOpt
-// kind 0x04) to its target module and core export name, mirroring
-// resolvePostReturnFuncGraph except that -- unlike post-return/callback --
-// the realloc option's target is legally allowed to live on a DIFFERENT core
-// instance than the lift's own core func: the ABI only requires realloc grow/
-// allocate in the same memory object the lift's params are lowered into
-// (memoryBytesOf(be.mod), which already resolves cross-instance for an
-// IMPORTED memory), not that it be co-located with the core func itself. The
-// `cross-abi-calls` suite's $C puts memory+realloc on a dedicated $Memory
-// core instance and only imports (not re-exports) the memory into $Core,
-// which hosts the lift's own core func -- see
-// docs/component-model-async-final3-fable.md Feature 2.
+// kind 0x04) to its target module and core export name. A separate core
+// instance can host realloc as long as it allocates in the lift's memory.
 //
 // Returns (nil, "", nil) when the lift declares no realloc option (the
 // caller then falls back to be.mod/"cabi_realloc"). Returns (nil, name, nil)
@@ -2174,30 +2994,6 @@ func resolveReallocFuncGraph(canon binary.Canon, coreFuncTarget func(int) (api.M
 		return mod, name, nil
 	}
 	return nil, "", nil
-}
-
-// resolveCallbackFuncGraph resolves an async lift's callback option
-// (CanonOpt kind 0x07) to its core export name, mirroring
-// resolvePostReturnFuncGraph/resolveReallocFuncGraph exactly (same
-// same-core-instance requirement -- invokeAsyncCallback calls be.callbackFn
-// on be.mod, so a callback targeting a different core instance would need
-// cross-instance calling this package doesn't support). Returns "" when the
-// lift declares no callback option (a stackful async lift, or a sync lift).
-func resolveCallbackFuncGraph(canon binary.Canon, coreFuncTarget func(int) (api.Module, string, error), liftMod api.Module) (string, error) {
-	for _, opt := range canon.Opts {
-		if opt.Kind != 0x07 { // callback
-			continue
-		}
-		mod, name, err := coreFuncTarget(int(opt.Idx))
-		if err != nil {
-			return "", fmt.Errorf("callback %w", err)
-		}
-		if mod != liftMod {
-			return "", fmt.Errorf("callback core func targets a different core instance than the lift's own core func; cross-instance callback is not supported")
-		}
-		return name, nil
-	}
-	return "", nil
 }
 
 // numImportedInstances counts the component's instance imports (extern sort
@@ -2240,7 +3036,7 @@ func componentInstanceDef(comp *binary.Component, idx uint32) (int, bool) {
 // componentInstanceSpaceIndices is componentInstanceDef's inverse: entry i is
 // the component instance index space slot comp.Instances[i] occupies. That is
 // the index other definitions (an instance-sort instantiate-arg, an
-// export/alias target) name it by, so it is the key instantiateNestedInstances
+// export/alias target) name it by, so it is the key linkNestedGraph
 // tracks sub-Instances under.
 func componentInstanceSpaceIndices(comp *binary.Component) []int {
 	out := make([]int, len(comp.Instances))
@@ -2262,10 +3058,116 @@ func componentInstanceSpaceIndices(comp *binary.Component) []int {
 	return out
 }
 
+type runtimeInstanceMember struct {
+	owner *Instance
+	be    *boundExport
+}
+
+func runtimeNestedInstance(comp *binary.Component, instances map[int]*Instance, index uint32, depth int) *Instance {
+	if comp == nil || depth >= 64 {
+		return nil
+	}
+	if in := instances[int(index)]; in != nil {
+		return in
+	}
+	if uint64(index) >= uint64(len(comp.ComponentInstanceSpace)) {
+		return nil
+	}
+	entry := comp.ComponentInstanceSpace[index]
+	switch entry.Kind {
+	case binary.ComponentInstanceFromExport:
+		if uint64(entry.Export) < uint64(len(comp.Exports)) {
+			return runtimeNestedInstance(comp, instances, comp.Exports[entry.Export].ExternIndex, depth+1)
+		}
+	case binary.ComponentInstanceFromAlias:
+		if uint64(entry.Alias) >= uint64(len(comp.Aliases)) {
+			return nil
+		}
+		alias := comp.Aliases[entry.Alias]
+		if alias.Sort != 0x05 || alias.TargetKind != 0x00 {
+			return nil
+		}
+		source := runtimeNestedInstance(comp, instances, alias.InstanceIdx, depth+1)
+		if source != nil && source.comp != nil {
+			for _, exp := range source.comp.Exports {
+				if exp.Name == alias.Name && exp.ExternType == 0x05 {
+					return runtimeNestedInstance(source.comp, source.instanceChildren, exp.ExternIndex, depth+1)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func runtimeInstanceMembers(comp *binary.Component, instances map[int]*Instance, index uint32, depth int, includeNested bool) map[string]runtimeInstanceMember {
+	if depth > 64 {
+		return nil
+	}
+	if in := instances[int(index)]; in != nil {
+		out := make(map[string]runtimeInstanceMember)
+		for name, be := range in.exports {
+			if includeNested || !strings.ContainsRune(name, '#') {
+				out[name] = runtimeInstanceMember{owner: in, be: be}
+			}
+		}
+		return out
+	}
+	if uint64(index) >= uint64(len(comp.ComponentInstanceSpace)) {
+		return nil
+	}
+	entry := comp.ComponentInstanceSpace[index]
+	switch entry.Kind {
+	case binary.ComponentInstanceFromDefinition:
+		if uint64(entry.Instance) >= uint64(len(comp.Instances)) {
+			return nil
+		}
+		inst := comp.Instances[entry.Instance]
+		child, ok := comp.ResolveComponentDefinition(inst.ComponentIdx)
+		if inst.Kind == 0x00 && ok && len(child.Exports) == 0 && validateShimComponent(child) == nil {
+			return map[string]runtimeInstanceMember{}
+		}
+	case binary.ComponentInstanceFromExport:
+		if uint64(entry.Export) < uint64(len(comp.Exports)) {
+			return runtimeInstanceMembers(comp, instances, comp.Exports[entry.Export].ExternIndex, depth+1, includeNested)
+		}
+	case binary.ComponentInstanceFromAlias:
+		if uint64(entry.Alias) >= uint64(len(comp.Aliases)) {
+			return nil
+		}
+		alias := comp.Aliases[entry.Alias]
+		if alias.TargetKind != 0x00 {
+			return nil
+		}
+		if source := runtimeNestedInstance(comp, instances, alias.InstanceIdx, depth+1); source != nil {
+			prefix := alias.Name + "#"
+			out := make(map[string]runtimeInstanceMember)
+			for name, be := range source.exports {
+				if strings.HasPrefix(name, prefix) {
+					out[strings.TrimPrefix(name, prefix)] = runtimeInstanceMember{owner: source, be: be}
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+			if source.comp != nil {
+				for _, exp := range source.comp.Exports {
+					if exp.Name == alias.Name && exp.ExternType == 0x05 {
+						return runtimeInstanceMembers(source.comp, source.instanceChildren, exp.ExternIndex, depth+1, includeNested)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // bindInstanceExportGraph is bindInstanceExport's graph-engine counterpart --
 // identical resolution of the re-export-shim shape (see host_import.go's
 // doc), but calling bindFuncExportGraph for each member.
-func bindInstanceExportGraph(comp *binary.Component, exp binary.Export, componentFunc func(uint32) (bool, int, aliasTarget, error), coreFuncTarget func(int) (api.Module, string, error), resolve abi.Resolver, exports map[string]*boundExport, abiCache *CompileCache) error {
+func bindInstanceExportGraph(comp *binary.Component, cfg *config, exp binary.Export, componentFunc func(uint32) (bool, int, aliasTarget, error), coreFuncTarget func(int) (api.Module, string, error), liftMemory func(int) (api.Memory, error), resolve abi.Resolver, exports map[string]*boundExport, abiCache *CompileCache, compInstances map[int]*Instance, remaining *uint64, depth int) error {
+	if depth > 64 {
+		return fmt.Errorf("component/instance: export %q is nested too deeply", exp.Name)
+	}
 	// The component-level "instance" sort index space is NOT simply
 	// [imported instances] ++ [comp.Instances]: per Binary.md, "all exports
 	// (of all sorts) introduce a new index that aliases the exported
@@ -2278,11 +3180,24 @@ func bindInstanceExportGraph(comp *binary.Component, exp binary.Export, componen
 	// (see componentinstancespace.go); componentInstanceDef reads it, falling
 	// back to the flat arithmetic only for a hand-built Component that has no
 	// index space at all.
+	if members := runtimeInstanceMembers(comp, compInstances, exp.ExternIndex, 0, true); members != nil {
+		for name, member := range members {
+			path, err := boundInstanceExportPath(exp.Name, name, remaining)
+			if err != nil {
+				return err
+			}
+			be := *member.be
+			if be.home == nil {
+				be.home = member.owner
+			}
+			exports[path] = &be
+		}
+		return nil
+	}
 	localIdx, ok := componentInstanceDef(comp, exp.ExternIndex)
 	if !ok {
-		if int(exp.ExternIndex) < len(comp.ComponentInstanceSpace) &&
-			comp.ComponentInstanceSpace[exp.ExternIndex].Kind == binary.ComponentInstanceFromImport {
-			return fmt.Errorf("component/instance: export %q references instance %d, which is an imported instance re-exported directly; unsupported", exp.Name, exp.ExternIndex)
+		if iface, err := importedInterface(comp, exp.ExternIndex); err == nil {
+			return bindHostInstanceReexport(comp, cfg, exp.ExternIndex, nil, iface, exp.Name, exports, remaining, depth)
 		}
 		if len(comp.ComponentInstanceSpace) == 0 && int(exp.ExternIndex) < numImportedInstances(comp) {
 			return fmt.Errorf("component/instance: export %q references instance %d, which is an imported instance re-exported directly; unsupported", exp.Name, exp.ExternIndex)
@@ -2295,26 +3210,29 @@ func bindInstanceExportGraph(comp *binary.Component, exp binary.Export, componen
 		// `(instance $types (export "event-kind" (type $driver "event-kind"))
 		// ...)`) is a synthetic instance built purely by re-listing existing
 		// sort entries -- almost always types, re-exported for external
-		// binding-generator consumption, never invoked by any wasm code. Bind
-		// only the func members (mirroring bindImportExportsGraph's own
-		// ExternType==0x01/0x03 split just above); every other sort (type,
-		// value, nested instance, component) is non-callable metadata with
-		// nothing to bind, exactly like a plain top-level type re-export.
+		// binding-generator consumption. Bind functions and walk nested
+		// instances to expose their callable members.
 		for _, member := range inst.Exports {
-			if member.Sort != 0x01 { // func
+			if member.Sort != 0x01 && member.Sort != 0x05 {
 				continue
 			}
-			diagName := instanceExportKey(exp.Name, member.Name)
-			// compInstances nil: same best-effort scope as the Kind==0x00 shim
-			// path below (its own doc: "never nested-instance aliases") -- an
-			// inline-export instance's func member aliasing a NESTED
-			// instance's export (rather than this component's own canon
-			// lift) is unexercised by any suite and out of scope here too.
-			be, err := bindFuncExportGraph(comp, member.SortIdx, componentFunc, coreFuncTarget, resolve, diagName, abiCache, nil)
+			diagName, err := boundInstanceExportPath(exp.Name, member.Name, remaining)
 			if err != nil {
 				return err
 			}
-			exports[diagName] = be
+			switch member.Sort {
+			case 0x01: // func
+				be, err := bindFuncExportGraph(comp, cfg, member.SortIdx, componentFunc, coreFuncTarget, liftMemory, resolve, diagName, abiCache, compInstances)
+				if err != nil {
+					return err
+				}
+				exports[diagName] = be
+			case 0x05: // instance
+				nested := binary.Export{Name: diagName, ExternType: member.Sort, ExternIndex: member.SortIdx}
+				if err := bindInstanceExportGraph(comp, cfg, nested, componentFunc, coreFuncTarget, liftMemory, resolve, exports, abiCache, compInstances, remaining, depth+1); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	}
@@ -2334,9 +3252,7 @@ func bindInstanceExportGraph(comp *binary.Component, exp binary.Export, componen
 		argByName[a.Name] = a
 	}
 	shimFuncImports := shimFuncImportNames(nested)
-
 	for _, member := range nested.Exports {
-		diagName := instanceExportKey(exp.Name, member.Name)
 		if member.ExternType != 0x01 { // func
 			// A non-func member of an exported interface is a type/value/
 			// instance re-export -- e.g. wasi:http/incoming-handler re-exports
@@ -2345,8 +3261,12 @@ func bindInstanceExportGraph(comp *binary.Component, exp binary.Export, componen
 			// skip them; only func members become boundExports.
 			continue
 		}
-		if int(member.ExternIndex) >= len(shimFuncImports) {
-			return fmt.Errorf("component/instance: %s: func index %d out of range of the shim's %d func import(s)", diagName, member.ExternIndex, len(shimFuncImports))
+		diagName, err := boundInstanceExportPath(exp.Name, member.Name, remaining)
+		if err != nil {
+			return err
+		}
+		if uint64(member.ExternIndex) >= uint64(len(shimFuncImports)) || shimFuncImports[member.ExternIndex] == "" {
+			return fmt.Errorf("component/instance: %s: shim func index %d does not resolve to an import", diagName, member.ExternIndex)
 		}
 		importName := shimFuncImports[member.ExternIndex]
 		arg, ok := argByName[importName]
@@ -2357,13 +3277,23 @@ func bindInstanceExportGraph(comp *binary.Component, exp binary.Export, componen
 			return fmt.Errorf("component/instance: %s: instantiate-arg %q has non-func sort %#x", diagName, importName, arg.Sort)
 		}
 
-		// A shim's instantiate-arg funcs are this component's own canon lifts,
-		// never nested-instance aliases, so no compInstances are needed here.
-		be, err := bindFuncExportGraph(comp, arg.SortIdx, componentFunc, coreFuncTarget, resolve, diagName, abiCache, nil)
+		be, err := bindFuncExportGraph(comp, cfg, arg.SortIdx, componentFunc, coreFuncTarget, liftMemory, resolve, diagName, abiCache, compInstances)
 		if err != nil {
 			return err
 		}
 		exports[diagName] = be
 	}
 	return nil
+}
+
+// A compact instance graph can produce many distinct paths to the same
+// export. Charge the flattened names and per-path work before expanding them.
+func boundInstanceExportPath(instance, member string, remaining *uint64) (string, error) {
+	const pathOverhead = 256
+	cost := uint64(len(instance)) + uint64(len(member)) + 1 + pathOverhead
+	if cost > *remaining {
+		return "", fmt.Errorf("component/instance: exported instance paths exceed the expansion budget")
+	}
+	*remaining -= cost
+	return instanceExportKey(instance, member), nil
 }

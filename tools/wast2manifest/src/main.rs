@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,7 @@ struct Case {
     wasm: Option<String>,
     message: Option<String>,
     generation_error: Option<String>,
+    registrations: BTreeMap<String, String>,
     actions: Vec<Action>,
 }
 
@@ -147,7 +148,7 @@ fn convert_file(root: &Path, source_path: &Path, output: &Path) -> Result<SuiteF
         .replace('\\', "/");
     let buffer = ParseBuffer::new(&source).with_context(|| relative.clone())?;
     let wast = parse::<Wast<'_>>(&buffer).with_context(|| relative.clone())?;
-    let mut definitions = HashMap::<String, String>::new();
+    let mut definitions = BTreeMap::<String, String>::new();
     let mut cases = Vec::<Case>::new();
     let mut active = None::<usize>;
 
@@ -163,6 +164,7 @@ fn convert_file(root: &Path, source_path: &Path, output: &Path) -> Result<SuiteF
                     "instantiate",
                     &mut module,
                     None,
+                    &definitions,
                     output,
                 );
                 cases.push(case?);
@@ -182,6 +184,7 @@ fn convert_file(root: &Path, source_path: &Path, output: &Path) -> Result<SuiteF
                     "definition",
                     &mut module,
                     None,
+                    &definitions,
                     output,
                 );
                 cases.push(case?);
@@ -205,6 +208,7 @@ fn convert_file(root: &Path, source_path: &Path, output: &Path) -> Result<SuiteF
                     wasm,
                     message: None,
                     generation_error,
+                    registrations: definitions.clone(),
                     actions: Vec::new(),
                 });
                 active = Some(cases.len() - 1);
@@ -221,6 +225,7 @@ fn convert_file(root: &Path, source_path: &Path, output: &Path) -> Result<SuiteF
                     "assert-invalid",
                     &mut module,
                     Some(message),
+                    &definitions,
                     output,
                 )?);
             }
@@ -236,6 +241,7 @@ fn convert_file(root: &Path, source_path: &Path, output: &Path) -> Result<SuiteF
                     "assert-malformed",
                     &mut module,
                     Some(message),
+                    &definitions,
                     output,
                 )?);
             }
@@ -250,6 +256,7 @@ fn convert_file(root: &Path, source_path: &Path, output: &Path) -> Result<SuiteF
                     "assert-unlinkable",
                     &mut module,
                     Some(message),
+                    &definitions,
                     output,
                 )?);
             }
@@ -281,6 +288,7 @@ fn convert_file(root: &Path, source_path: &Path, output: &Path) -> Result<SuiteF
                         "assert-instantiation-trap",
                         &mut module,
                         Some(message),
+                        &definitions,
                         output,
                     )?);
                 }
@@ -324,6 +332,7 @@ fn encoded_case(
     kind: &str,
     module: &mut QuoteWat<'_>,
     message: Option<&str>,
+    registrations: &BTreeMap<String, String>,
     output: &Path,
 ) -> Result<Case> {
     let id = case_id(source, directive_index, line);
@@ -342,6 +351,7 @@ fn encoded_case(
         wasm,
         message: message.map(str::to_string),
         generation_error,
+        registrations: registrations.clone(),
         actions: Vec::new(),
     })
 }
@@ -365,6 +375,7 @@ fn unsupported_case(source: &str, directive_index: usize, line: usize, error: St
         wasm: None,
         message: None,
         generation_error: Some(error),
+        registrations: BTreeMap::new(),
         actions: Vec::new(),
     }
 }

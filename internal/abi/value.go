@@ -16,6 +16,8 @@ package abi
 //   - char -> rune
 //   - string -> string
 //   - list<T> -> []Value
+//   - fixed-length-list<T, N> -> []Value with exactly N elements
+//   - map<K, V> -> []Value of two-element []Value entries
 //   - record -> []Value (field order, not map)
 //   - tuple -> []Value
 //   - variant -> VariantValue

@@ -21,11 +21,18 @@ func TestDecodeLimitsNestedDepth(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "nesting depth") {
 		t.Fatalf("DecodeWithLimits error = %v, want nesting depth", err)
 	}
+	max := int(DefaultDecodeLimits.MaxDepth)
+	if _, err := Decode(bytes.NewReader(nestedComponentBytes(max))); err != nil {
+		t.Fatalf("Decode at maximum nesting depth: %v", err)
+	}
+	if _, err := Decode(bytes.NewReader(nestedComponentBytes(max + 1))); err == nil || !strings.Contains(err.Error(), "nesting depth") {
+		t.Fatalf("Decode above maximum nesting depth = %v, want nesting depth error", err)
+	}
 }
 
 func TestDecodeLimitsAggregateSections(t *testing.T) {
 	component := append([]byte{}, componentPreambleForTest()...)
-	component = append(component, 0, 0, 0, 0, 0, 0) // three empty custom sections
+	component = append(component, 0, 1, 0, 0, 1, 0, 0, 1, 0) // three custom sections with empty names
 	_, err := DecodeWithLimits(bytes.NewReader(component), DecodeLimits{MaxInputBytes: uint64(len(component)), MaxDepth: 4, MaxSections: 2})
 	if err == nil || !strings.Contains(err.Error(), "section limit") {
 		t.Fatalf("DecodeWithLimits error = %v, want section limit", err)

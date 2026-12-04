@@ -212,7 +212,7 @@ func TestRecordWithMultipleFields(t *testing.T) {
 	}
 
 	// Load it back
-	loaded, err := loadRecord(mem, 0, desc, resolve)
+	loaded, err := (memoryLoader{StringEncoding: UTF8}).loadRecord(mem, 0, desc, resolve)
 	if err != nil {
 		t.Errorf("loadRecord failed: %v", err)
 	}
@@ -242,13 +242,36 @@ func TestTupleWithMultipleElements(t *testing.T) {
 	}
 
 	// Load it back
-	loaded, err := loadTuple(mem, 0, desc, resolve)
+	loaded, err := (memoryLoader{StringEncoding: UTF8}).loadTuple(mem, 0, desc, resolve)
 	if err != nil {
 		t.Errorf("loadTuple failed: %v", err)
 	}
 
 	if len(loaded.([]Value)) != 3 {
 		t.Errorf("expected 3 elements, got %d", len(loaded.([]Value)))
+	}
+}
+
+func TestStoreVariantWithOptionalPayload(t *testing.T) {
+	optionIndex := uint32(0)
+	desc := bintype.VariantDesc{Cases: []bintype.VariantCase{
+		{Name: "unit"},
+		{Name: "optional", Type: &bintype.TypeRef{TypeIndex: &optionIndex}},
+	}}
+	resolve := func(uint32) bintype.TypeDesc {
+		return bintype.OptionDesc{Element: bintype.TypeRef{Primitive: "u32"}}
+	}
+	loader := memoryLoader{StringEncoding: UTF8}
+	mem := make([]byte, 32)
+	for _, payload := range []Value{uint32(42), nil} {
+		want := VariantValue{Disc: 1, Payload: payload}
+		if err := storeVariant(mem, 0, want, desc, resolve, Realloc{}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := loader.loadVariant(mem, 0, desc, resolve)
+		if err != nil || got != want {
+			t.Fatalf("optional variant round trip = %v, %v; want %v", got, err, want)
+		}
 	}
 }
 
@@ -273,7 +296,7 @@ func TestVariantWithPayload(t *testing.T) {
 	}
 
 	// Load it back
-	loaded, err := loadVariant(mem, 0, desc, resolve)
+	loaded, err := (memoryLoader{StringEncoding: UTF8}).loadVariant(mem, 0, desc, resolve)
 	if err != nil {
 		t.Errorf("loadVariant failed: %v", err)
 	}
@@ -295,7 +318,7 @@ func TestEmptyString(t *testing.T) {
 	}
 
 	// Load it back
-	loaded, err := loadString(mem, 0)
+	loaded, err := (memoryLoader{StringEncoding: UTF8}).loadString(mem, 0)
 	if err != nil {
 		t.Errorf("loadString empty failed: %v", err)
 	}

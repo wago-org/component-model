@@ -61,6 +61,12 @@ type (
 	// ListDesc is an unbounded sequence. Its Value is a []Value -- or, for
 	// list<u8> specifically, a []byte, which lowers with a single copy.
 	ListDesc = binary.ListDesc
+	// FixedLengthListDesc is a sequence with exactly Length elements. Prefer
+	// TypeTable.FixedList when building a signature.
+	FixedLengthListDesc = binary.FixedLengthListDesc
+	// MapDesc is a map. Its Value is a []Value of two-element key and value
+	// tuples in transfer order, including any repeated keys.
+	MapDesc = binary.MapDesc
 	// TupleDesc is a positional product type. Its Value is a []Value.
 	TupleDesc = binary.TupleDesc
 	// FlagsDesc is a named bitset. Its Value is a uint32 of set bits.
@@ -120,3 +126,7 @@ type ResultValue = abi.ResultValue
 // Prim("string"). Valid names are bool, s8, s16, s32, s64, u8, u16, u32,
 // u64, f32, f64, char, string.
 func Prim(name string) TypeRef { return TypeRef{Primitive: name} }
+
+// Primitive is the ergonomic spelling of a top-level primitive TypeDesc.
+// Use Prim for a primitive nested inside a TypeTable composite.
+func Primitive(name string) PrimitiveDesc { return PrimitiveDesc{Prim: name} }

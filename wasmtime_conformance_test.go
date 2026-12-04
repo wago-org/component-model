@@ -3,6 +3,7 @@ package component_test
 import (
 	"context"
 	_ "embed"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -26,6 +27,52 @@ var wasmtimePostReturnTrap []byte
 
 //go:embed testdata/wasmtime/post_return_string.wasm
 var wasmtimePostReturnString []byte
+
+//go:embed testdata/cross-instance-post-return.wasm
+var crossInstancePostReturn []byte
+
+//go:embed testdata/cross-instance-callback.wasm
+var crossInstanceCallback []byte
+
+func TestCrossInstancePostReturnRunsAfterLifting(t *testing.T) {
+	err := withWasmtimeInstance(t, crossInstancePostReturn, func(instance *component.Instance) error {
+		ctx := context.Background()
+		got, err := instance.Call(ctx, "get")
+		if err != nil {
+			return err
+		}
+		if len(got) != 1 || got[0] != "hello" {
+			return fmt.Errorf("lifted string = %v, want [hello]", got)
+		}
+		got, err = instance.Call(ctx, "first-byte")
+		if err != nil {
+			return err
+		}
+		if len(got) != 1 || got[0] != uint32('X') {
+			return fmt.Errorf("byte after cleanup = %v, want [88]", got)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCrossInstanceCallbackResumesYieldedTask(t *testing.T) {
+	err := withWasmtimeInstance(t, crossInstanceCallback, func(instance *component.Instance) error {
+		got, err := instance.Call(context.Background(), "exercise")
+		if err != nil {
+			return err
+		}
+		if len(got) != 1 || got[0] != uint32(42) {
+			return fmt.Errorf("callback result = %v, want [42]", got)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
 func withWasmtimeInstance(t *testing.T, wasm []byte, use func(*component.Instance) error) error {
 	t.Helper()

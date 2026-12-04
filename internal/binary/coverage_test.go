@@ -22,11 +22,12 @@ import (
 //	type4  component{ import "x" func; export "y" func()->u32 }
 //	import "test:pkg/comp" (component (type 4))
 //	type5  resource (rep i32) (dtor)
-//	type6  own<5>
-//	type7  borrow<5>
+//	export "r" introduces public type index 6, equal to type5
+//	type6  own<6>
+//	type7  borrow<6>
 //	type8  func(a:u32,b:u32,c:u32,d:u32,e:own<r>,f:borrow<r>)->u32
-//	export "allprims" (type 0), "t" (type 1), "nested" (type 3),
-//	       "r" (type 5), "many" (func)
+//	export "r" (type 5), "allprims" (type 0), "t" (type 1),
+//	       "nested" (type 3), "many" (func)
 func TestExtendedComponentFixture(t *testing.T) {
 	data, err := fixtureFS.ReadFile("testdata/extended_component.wasm")
 	if err != nil {
@@ -127,14 +128,15 @@ func TestExtendedComponentFixture(t *testing.T) {
 		t.Error("resource dtor: got nil, want a destructor function index")
 	}
 
-	// type6/7: own<5>/borrow<5>.
+	// type6/7: own<public-r>/borrow<public-r>. The resource export adds
+	// full type-space index 6 before these two type definitions.
 	own, ok := c.Types[6].Descriptor.(OwnDesc)
-	if !ok || own.ResourceType != 5 {
-		t.Errorf("type[6]: got %+v, want OwnDesc{ResourceType:5}", c.Types[6].Descriptor)
+	if !ok || own.ResourceType != 6 {
+		t.Errorf("type[6]: got %+v, want OwnDesc{ResourceType:6}", c.Types[6].Descriptor)
 	}
 	borrow, ok := c.Types[7].Descriptor.(BorrowDesc)
-	if !ok || borrow.ResourceType != 5 {
-		t.Errorf("type[7]: got %+v, want BorrowDesc{ResourceType:5}", c.Types[7].Descriptor)
+	if !ok || borrow.ResourceType != 6 {
+		t.Errorf("type[7]: got %+v, want BorrowDesc{ResourceType:6}", c.Types[7].Descriptor)
 	}
 
 	// type8: func with 6 params (4 plain u32, 1 own, 1 borrow), unnamed u32 result.
@@ -145,10 +147,10 @@ func TestExtendedComponentFixture(t *testing.T) {
 	if len(fn.Params) != 6 {
 		t.Fatalf("func params: got %d, want 6", len(fn.Params))
 	}
-	if fn.Params[4].Name != "e" || fn.Params[4].Type.TypeIndex == nil || *fn.Params[4].Type.TypeIndex != 6 {
+	if fn.Params[4].Name != "e" || fn.Params[4].Type.TypeIndex == nil || *fn.Params[4].Type.TypeIndex != 7 {
 		t.Errorf("param[4] (own): got %+v", fn.Params[4])
 	}
-	if fn.Params[5].Name != "f" || fn.Params[5].Type.TypeIndex == nil || *fn.Params[5].Type.TypeIndex != 7 {
+	if fn.Params[5].Name != "f" || fn.Params[5].Type.TypeIndex == nil || *fn.Params[5].Type.TypeIndex != 8 {
 		t.Errorf("param[5] (borrow): got %+v", fn.Params[5])
 	}
 	if fn.Results.Unnamed == nil || fn.Results.Unnamed.Primitive != "u32" {
@@ -160,8 +162,8 @@ func TestExtendedComponentFixture(t *testing.T) {
 		t.Errorf("imports: got %+v, want one test:pkg/comp (component sort 0x04)", c.Imports)
 	}
 
-	// 5 exports: allprims, t, nested, r, many.
-	wantExports := []string{"allprims", "t", "nested", "r", "many"}
+	// 5 exports: r is named before the function type uses it.
+	wantExports := []string{"r", "allprims", "t", "nested", "many"}
 	if len(c.Exports) != len(wantExports) {
 		t.Fatalf("exports: got %d, want %d (%+v)", len(c.Exports), len(wantExports), c.Exports)
 	}
@@ -327,7 +329,9 @@ func TestHugeVectorCountRejectedBeforeAllocation(t *testing.T) {
 
 func TestDuplicateStartRejected(t *testing.T) {
 	// start payload: funcidx=0, vec(args)=0, result-count=0
-	buf := append(preamble(), 9, 3, 0, 0, 0, 9, 3, 0, 0, 0)
+	buf := append(preamble(), 7, 5, 1, 0x40, 0, 1, 0)
+	buf = append(buf, 10, 6, 1, 0, 1, 'f', 1, 0)
+	buf = append(buf, 9, 3, 0, 0, 0, 9, 3, 0, 0, 0)
 	if _, err := Decode(bytes.NewReader(buf)); err == nil || !strings.Contains(err.Error(), "duplicate start") {
 		t.Fatalf("Decode error = %v, want duplicate start error", err)
 	}
@@ -401,7 +405,7 @@ func TestCustomSectionTruncatedBody(t *testing.T) {
 }
 
 func TestCustomSectionAcceptedAndRecorded(t *testing.T) {
-	buf := append(preamble(), 0x00, 0x02, 0xaa, 0xbb)
+	buf := append(preamble(), 0x00, 0x02, 0x00, 0xaa)
 	c, err := Decode(bytes.NewReader(buf))
 	if err != nil {
 		t.Fatal(err)
@@ -532,14 +536,12 @@ func TestExportSectionWithAscribedType(t *testing.T) {
 	// a valid externdesc (sort=0x01 func, typeidx=0). Exercises the
 	// "hasType == 0x01" branch that reads the ascribed externdesc.
 	body := []byte{0x01, 0x00, 0x01, 'x', 0x01, 0x00, 0x01, 0x01, 0x00}
-	buf := append(preamble(), 11, byte(len(body)))
-	buf = append(buf, body...)
-	c, err := Decode(bytes.NewReader(buf))
+	exports, offset, err := decodeExportSection(body, 0, uint32(len(body)))
 	if err != nil {
-		t.Fatalf("Decode: %v", err)
+		t.Fatalf("decodeExportSection: %v", err)
 	}
-	if len(c.Exports) != 1 || c.Exports[0].Name != "x" {
-		t.Errorf("exports: got %+v", c.Exports)
+	if offset != len(body) || len(exports) != 1 || exports[0].Name != "x" || !exports[0].Ascribed || exports[0].AscribedExternType != 0x01 || exports[0].AscribedTypeIndex != 0 {
+		t.Errorf("exports through offset %d: got %+v", offset, exports)
 	}
 }
 
@@ -584,11 +586,10 @@ func TestSectionSizeMismatch(t *testing.T) {
 // ---------------------------------------------------------------------
 
 func TestReadExternNameAttributes(t *testing.T) {
-	// Kind byte 0x02 (name + attributes) is explicitly unsupported (M1).
 	buf := []byte{0x02}
 	_, _, err := readExternName(buf, 0)
-	if err == nil || !strings.Contains(err.Error(), "unsupported (M1)") {
-		t.Errorf("got err=%v, want unsupported (M1) extern name attributes error", err)
+	if err == nil {
+		t.Fatal("accepted a truncated annotated name")
 	}
 }
 
@@ -634,6 +635,7 @@ func TestReadExterndescSorts(t *testing.T) {
 		{"type bound sub (0x03 0x01)", []byte{0x03, 0x01}, false},
 		{"type bound truncated", []byte{0x03}, true},
 		{"type bound eq truncated index", []byte{0x03, 0x00}, true},
+		{"invalid type bound", []byte{0x03, 0x02}, true},
 		{"unsupported sort (value, 0x02)", []byte{0x02}, true},
 		{"unknown sort", []byte{0xff}, true},
 		{"empty buffer", nil, true},
@@ -762,7 +764,7 @@ func TestReadComponentDecl(t *testing.T) {
 	t.Run("import decl", func(t *testing.T) {
 		// tag=0x03, name kind=0x00 len=1 "x", externdesc sort=0x01(func) typeidx=0.
 		buf := []byte{0x03, 0x00, 0x01, 'x', 0x01, 0x00}
-		off, err := readComponentDecl(buf, 0)
+		off, err := readComponentDecl(buf, 0, nil, nil)
 		if err != nil {
 			t.Fatalf("readComponentDecl: %v", err)
 		}
@@ -773,7 +775,7 @@ func TestReadComponentDecl(t *testing.T) {
 
 	t.Run("import decl bad name", func(t *testing.T) {
 		buf := []byte{0x03, 0xff}
-		_, err := readComponentDecl(buf, 0)
+		_, err := readComponentDecl(buf, 0, nil, nil)
 		if err == nil {
 			t.Fatal("expected error")
 		}
@@ -781,7 +783,7 @@ func TestReadComponentDecl(t *testing.T) {
 
 	t.Run("import decl bad externdesc", func(t *testing.T) {
 		buf := []byte{0x03, 0x00, 0x01, 'x', 0xff}
-		_, err := readComponentDecl(buf, 0)
+		_, err := readComponentDecl(buf, 0, nil, nil)
 		if err == nil {
 			t.Fatal("expected error")
 		}
@@ -791,7 +793,7 @@ func TestReadComponentDecl(t *testing.T) {
 		// tag=0x04 (export decl, handled by readInstanceDeclDesc): name +
 		// externdesc.
 		buf := []byte{0x04, 0x00, 0x01, 'x', 0x01, 0x00}
-		off, err := readComponentDecl(buf, 0)
+		off, err := readComponentDecl(buf, 0, nil, nil)
 		if err != nil {
 			t.Fatalf("readComponentDecl: %v", err)
 		}
@@ -801,7 +803,7 @@ func TestReadComponentDecl(t *testing.T) {
 	})
 
 	t.Run("truncated", func(t *testing.T) {
-		_, err := readComponentDecl(nil, 0)
+		_, err := readComponentDecl(nil, 0, nil, nil)
 		if !errors.Is(err, ErrTruncatedBinary) {
 			t.Errorf("got err=%v, want ErrTruncatedBinary", err)
 		}
@@ -848,6 +850,59 @@ func TestReadComponenttype(t *testing.T) {
 // Descriptor-level byte errors: variant refines, resourcetype, instance
 // decls, valtype vectors.
 // ---------------------------------------------------------------------
+
+func TestTypeLabelValidation(t *testing.T) {
+	for _, name := range []string{"a", "A1-2-3", "HTML-to-JSON", "m1x3d-4CR0NYMS"} {
+		if !isLabel(name) {
+			t.Errorf("rejected valid label %q", name)
+		}
+	}
+	for _, name := range []string{"", "0-title", "Title", "a--b", "title-", "déjà", "my_input"} {
+		if isLabel(name) {
+			t.Errorf("accepted invalid label %q", name)
+		}
+	}
+	if err := validateLabels([]string{"foo-BAR", "foobar"}, labelName, "record field"); err == nil {
+		t.Error("accepted labels with the same canonical spelling")
+	}
+}
+
+func TestExternNameValidation(t *testing.T) {
+	valid := []string{
+		"read-XML", "[constructor]file", "[method]file.read", "[static][get]file.size",
+		"test:net/ipv4@0.3", "test:net/ipv4@2", "test:net/ipv4@2.0.0-alpha.1+001",
+	}
+	for _, name := range valid {
+		if !validExternName(name) {
+			t.Errorf("rejected valid extern name %q", name)
+		}
+	}
+	invalid := []string{
+		"", "MixedCase", "[get]", "[constructor]a.b", "[method]file.[get]size",
+		"Test:net/ipv4", "test:net/5", "test:net/ipv4@2.0", "test:net/ipv4@0.3.0-01",
+	}
+	for _, name := range invalid {
+		if validExternName(name) {
+			t.Errorf("accepted invalid extern name %q", name)
+		}
+	}
+	for _, test := range []struct {
+		version, suffix string
+		valid           bool
+	}{
+		{"0.3", ".2", true},
+		{"2", ".7.5+build.1", true},
+		{"0.0.1-alpha", "+build.1", true},
+		{"0.3", "", false},
+		{"0.3", ".2-rc.1", false},
+		{"2.7", ".5", false},
+		{"0.2", ".a", false},
+	} {
+		if got := validInterfaceSuffix(test.version, test.suffix); got != test.valid {
+			t.Errorf("version %q with suffix %q = %t, want %t", test.version, test.suffix, got, test.valid)
+		}
+	}
+}
 
 func TestReadValTypeRefInvalidPrimitive(t *testing.T) {
 	// Negative s33 whose low 7 bits aren't a valid primvaltype code.
@@ -1041,7 +1096,7 @@ func TestReadInstanceDeclDesc(t *testing.T) {
 	})
 
 	t.Run("alias decl", func(t *testing.T) {
-		buf := []byte{0x02, 0x01, 0x00, 0x00, 0x01, 'x'}
+		buf := []byte{0x02, 0x03, 0x00, 0x00, 0x01, 'x'}
 		off, err := readInstanceDeclDesc(buf, 0)
 		if err != nil {
 			t.Fatalf("readInstanceDeclDesc: %v", err)
@@ -1096,9 +1151,9 @@ func TestReadInstanceDeclDesc(t *testing.T) {
 	t.Run("core type: module type with import/type/alias/export decls", func(t *testing.T) {
 		buf := []byte{
 			0x50, 0x04, // module type, 4 decls
-			0x00, 0x00, 0x00, 0x00, 0x00, // import: nm "" nm "" importdesc(func 0)
 			0x01, 0x60, 0x00, 0x00, // type: empty func type
-			0x02, 0x00, 0x01, 0x00, 0x00, // alias: sort 0x00, outer(0x01) ct 0 idx 0
+			0x00, 0x00, 0x00, 0x00, 0x00, // import: nm "" nm "" importdesc(func 0)
+			0x02, 0x10, 0x01, 0x00, 0x00, // alias: core type sort, outer ct 0 idx 0
 			0x03, 0x00, 0x00, 0x00, // export: nm "" importdesc(func 0)
 		}
 		off, err := readCoretypeDef(buf, 0)
@@ -1209,14 +1264,20 @@ func TestReadLabelTruncated(t *testing.T) {
 // otherwise reachable through a real wasm-tools fixture.
 // ---------------------------------------------------------------------
 
-func TestReadDeftypeDescUnsupportedTag(t *testing.T) {
-	// 0x67 is not a recognized defvaltype tag (valid tags are documented as
-	// 0x68..0x72 plus the primvaltype range and the 0x3f/0x40/0x41/0x42
-	// aggregate tags).
-	buf := []byte{0x67}
-	_, _, err := readDeftypeDesc(buf, 0)
-	if err == nil || !strings.Contains(err.Error(), "unsupported (M1)") {
-		t.Errorf("got err=%v, want unsupported (M1) defvaltype tag error", err)
+func TestReadDeftypeDescFixedLengthList(t *testing.T) {
+	desc, off, err := readDeftypeDesc([]byte{0x67, 0x7d, 0x03}, 0)
+	if err != nil {
+		t.Fatalf("readDeftypeDesc: %v", err)
+	}
+	if off != 3 {
+		t.Fatalf("offset = %d, want 3", off)
+	}
+	fixed, ok := desc.(FixedLengthListDesc)
+	if !ok {
+		t.Fatalf("descriptor = %T, want FixedLengthListDesc", desc)
+	}
+	if fixed.Element.Primitive != "u8" || fixed.Length != 3 {
+		t.Fatalf("descriptor = %+v, want fixed-length-list<u8, 3>", fixed)
 	}
 }
 
@@ -1409,7 +1470,7 @@ func TestReadVariantDescElementErrorPropagates(t *testing.T) {
 
 func TestReadLabelValtypeVecDescErrors(t *testing.T) {
 	t.Run("truncated count", func(t *testing.T) {
-		_, _, err := readLabelValtypeVecDesc(nil, 0)
+		_, _, err := readLabelValtypeVecDesc[FuncParam](nil, 0, "function parameter")
 		if err == nil {
 			t.Fatal("expected error")
 		}
@@ -1417,7 +1478,7 @@ func TestReadLabelValtypeVecDescErrors(t *testing.T) {
 
 	t.Run("bad name", func(t *testing.T) {
 		buf := []byte{0x01} // count=1, no name bytes
-		_, _, err := readLabelValtypeVecDesc(buf, 0)
+		_, _, err := readLabelValtypeVecDesc[FuncParam](buf, 0, "function parameter")
 		if err == nil {
 			t.Fatal("expected error")
 		}
@@ -1425,7 +1486,7 @@ func TestReadLabelValtypeVecDescErrors(t *testing.T) {
 
 	t.Run("bad type", func(t *testing.T) {
 		buf := []byte{0x01, 0x01, 'x'} // count=1, name="x", no type byte
-		_, _, err := readLabelValtypeVecDesc(buf, 0)
+		_, _, err := readLabelValtypeVecDesc[FuncParam](buf, 0, "function parameter")
 		if err == nil {
 			t.Fatal("expected error")
 		}
@@ -1459,6 +1520,7 @@ func TestIsTypeDescMarkers(t *testing.T) {
 	RecordDesc{}.isTypeDesc()
 	VariantDesc{}.isTypeDesc()
 	ListDesc{}.isTypeDesc()
+	FixedLengthListDesc{}.isTypeDesc()
 	TupleDesc{}.isTypeDesc()
 	FlagsDesc{}.isTypeDesc()
 	EnumDesc{}.isTypeDesc()
@@ -1483,6 +1545,7 @@ func TestKindStrings(t *testing.T) {
 		{"record", RecordDesc{}, "record"},
 		{"variant", VariantDesc{}, "variant"},
 		{"list", ListDesc{}, "list"},
+		{"fixed-length-list", FixedLengthListDesc{}, "fixed-length-list"},
 		{"tuple", TupleDesc{}, "tuple"},
 		{"flags", FlagsDesc{}, "flags"},
 		{"enum", EnumDesc{}, "enum"},
@@ -1725,28 +1788,22 @@ func TestDecodeCoreInstance_InvalidKind(t *testing.T) {
 }
 
 func TestDecodeInstance(t *testing.T) {
-	buf := preamble()
-	// Section 5: instance
 	instBody := []byte{
 		0x01, // count = 1
 		0x00, // kind = instantiate
 		0x00, // componentIdx = 0
 		0x00, // argCount = 0
 	}
-	buf = append(buf, 0x05, byte(len(instBody)))
-	buf = append(buf, instBody...)
-
-	c, err := Decode(bytes.NewReader(buf))
+	instances, _, err := decodeInstanceSection(instBody, 0, uint32(len(instBody)))
 	if err != nil {
-		t.Fatalf("Decode: %v", err)
+		t.Fatalf("decodeInstanceSection: %v", err)
 	}
-	if len(c.Instances) != 1 || c.Instances[0].Kind != 0x00 {
+	if len(instances) != 1 || instances[0].Kind != 0x00 {
 		t.Errorf("instance not decoded")
 	}
 }
 
 func TestDecodeAlias(t *testing.T) {
-	buf := preamble()
 	// Section 6: alias (export target)
 	// sort=0x01 (func), target=0x00 (export), instanceidx=0, name="f"
 	aliasBody := []byte{
@@ -1756,24 +1813,20 @@ func TestDecodeAlias(t *testing.T) {
 		0x00,      // instance index = 0
 		0x01, 'f', // label: len=1, "f"
 	}
-	buf = append(buf, 0x06, byte(len(aliasBody)))
-	buf = append(buf, aliasBody...)
-
-	c, err := Decode(bytes.NewReader(buf))
+	aliases, _, err := decodeAliasSection(aliasBody, 0, uint32(len(aliasBody)))
 	if err != nil {
-		t.Fatalf("Decode: %v", err)
+		t.Fatalf("decodeAliasSection: %v", err)
 	}
-	if len(c.Aliases) != 1 {
+	if len(aliases) != 1 {
 		t.Errorf("alias not decoded")
 	}
-	alias := c.Aliases[0]
+	alias := aliases[0]
 	if alias.Sort != 0x01 || alias.TargetKind != 0x00 || alias.Name != "f" {
 		t.Errorf("alias decoded incorrectly: %+v", alias)
 	}
 }
 
 func TestDecodeAlias_CoreExport(t *testing.T) {
-	buf := preamble()
 	// Section 6: alias with core export
 	// sort=0x00 (core) + discriminator, target=0x01 (core export)
 	aliasBody := []byte{
@@ -1784,17 +1837,14 @@ func TestDecodeAlias_CoreExport(t *testing.T) {
 		0x00,      // instance index = 0
 		0x01, 'f', // label
 	}
-	buf = append(buf, 0x06, byte(len(aliasBody)))
-	buf = append(buf, aliasBody...)
-
-	c, err := Decode(bytes.NewReader(buf))
+	aliases, _, err := decodeAliasSection(aliasBody, 0, uint32(len(aliasBody)))
 	if err != nil {
-		t.Fatalf("Decode: %v", err)
+		t.Fatalf("decodeAliasSection: %v", err)
 	}
-	if len(c.Aliases) != 1 {
+	if len(aliases) != 1 {
 		t.Fatalf("alias not decoded")
 	}
-	alias := c.Aliases[0]
+	alias := aliases[0]
 	if alias.TargetKind != 0x01 {
 		t.Errorf("core export target not decoded")
 	}
@@ -1802,13 +1852,14 @@ func TestDecodeAlias_CoreExport(t *testing.T) {
 
 func TestDecodeAlias_Outer(t *testing.T) {
 	buf := preamble()
+	buf = append(buf, 0x07, 0x02, 0x01, 0x73) // one string type
 	// Section 6: alias with outer target
-	// sort=0x01 (func), target=0x02 (outer)
+	// sort=0x03 (type), target=0x02 (outer)
 	aliasBody := []byte{
 		0x01, // count = 1
-		0x01, // sort = func
+		0x03, // sort = type
 		0x02, // target kind = outer
-		0x01, // outer count = 1
+		0x00, // outer count = 0
 		0x00, // outer index = 0
 	}
 	buf = append(buf, 0x06, byte(len(aliasBody)))
@@ -1824,11 +1875,6 @@ func TestDecodeAlias_Outer(t *testing.T) {
 }
 
 func TestDecodeCanon_Lift(t *testing.T) {
-	buf := preamble()
-	// Add a type first (for the canon to reference)
-	buf = append(buf, 0x07, 0x01, 0x00) // section 7, size 1, count=0
-
-	// Section 8: canon with lift
 	// 0x00 0x00 coreidx opts typeidx
 	canonBody := []byte{
 		0x01, // count = 1
@@ -1838,17 +1884,17 @@ func TestDecodeCanon_Lift(t *testing.T) {
 		0x00, // opt count = 0
 		0x00, // type idx = 0
 	}
-	buf = append(buf, 0x08, byte(len(canonBody)))
-	buf = append(buf, canonBody...)
-
-	c, err := Decode(bytes.NewReader(buf))
+	canons, offset, err := decodeCanonSection(canonBody, 0, uint32(len(canonBody)))
 	if err != nil {
-		t.Fatalf("Decode: %v", err)
+		t.Fatalf("decodeCanonSection: %v", err)
 	}
-	if len(c.Canons) != 1 {
+	if offset != len(canonBody) {
+		t.Fatalf("offset = %d, want %d", offset, len(canonBody))
+	}
+	if len(canons) != 1 {
 		t.Errorf("canon not decoded")
 	}
-	canon := c.Canons[0]
+	canon := canons[0]
 	if canon.Kind != 0x00 || canon.CoreFuncIdx != 0 || canon.TypeIdx != 0 {
 		t.Errorf("lift canon decoded incorrectly: %+v", canon)
 	}
@@ -1878,6 +1924,10 @@ func TestDecodeCanon_Lower(t *testing.T) {
 
 func TestDecodeCanon_Resource(t *testing.T) {
 	buf := preamble()
+	// Section 7: one local resource type, rep i32, no destructor.
+	typeBody := []byte{0x01, 0x3f, 0x7f, 0x00}
+	buf = append(buf, 0x07, byte(len(typeBody)))
+	buf = append(buf, typeBody...)
 	// Section 8: canon with resource.new
 	canonBody := []byte{
 		0x01, // count = 1
@@ -1913,6 +1963,8 @@ func TestDecodeCanon_UnsupportedKind(t *testing.T) {
 
 func TestDecodeStart(t *testing.T) {
 	buf := preamble()
+	buf = append(buf, 7, 5, 1, 0x40, 0, 1, 0)
+	buf = append(buf, 10, 6, 1, 0, 1, 'f', 1, 0)
 	// Section 9: start
 	// funcidx vec(valueidx) resultcount
 	startBody := []byte{
@@ -1932,24 +1984,57 @@ func TestDecodeStart(t *testing.T) {
 	}
 }
 
-func TestDecodeStart_WithArgsAndResults(t *testing.T) {
-	buf := preamble()
-	// Section 9: start with args and results
-	startBody := []byte{
-		0x00,       // func idx = 0
-		0x02,       // arg count = 2
-		0x00, 0x01, // args: 0, 1
-		0x02, // result count = 2
+func TestDecodeStartRejectsForwardFunctionReference(t *testing.T) {
+	buf := append(preamble(), 9, 3, 0, 0, 0)
+	buf = append(buf, 7, 5, 1, 0x40, 0, 1, 0)
+	buf = append(buf, 10, 6, 1, 0, 1, 'f', 1, 0)
+	_, err := Decode(bytes.NewReader(buf))
+	if err == nil || !strings.Contains(err.Error(), "not defined before the start") {
+		t.Fatalf("forward start function reference: %v", err)
 	}
-	buf = append(buf, 0x09, byte(len(startBody)))
-	buf = append(buf, startBody...)
+}
 
-	c, err := Decode(bytes.NewReader(buf))
-	if err != nil {
-		t.Fatalf("Decode: %v", err)
+func TestDecodeStart_WithArgsAndResults(t *testing.T) {
+	start, _, err := decodeStartSection([]byte{0, 2, 0, 1, 2}, 0, 5)
+	if err != nil || start == nil || len(start.Args) != 2 || start.ResultCount != 2 {
+		t.Fatalf("decode start arguments and results: %+v, %v", start, err)
 	}
-	if c.Start == nil || len(c.Start.Args) != 2 || c.Start.ResultCount != 2 {
-		t.Errorf("start with args/results not decoded correctly: %+v", c.Start)
+}
+
+func TestDecodeStartRejectsInvalidValueFlow(t *testing.T) {
+	const valueImport, valueExport = 10, 11
+	importInput := []byte{valueImport, 6, 1, 0, 1, 'x', 2, 0x79}
+	exportInput := []byte{valueExport, 7, 1, 0, 1, 'a', 2, 0, 0}
+	for _, tt := range []struct {
+		name, want string
+		body       []byte
+	}{
+		{"unused", "was not consumed", importInput},
+		{"duplicate", "already consumed", append(append(append([]byte(nil), importInput...), exportInput...), valueExport, 7, 1, 0, 1, 'b', 2, 0, 0)},
+		{"start-type", "incompatible value type", append(append([]byte(nil), importInput...),
+			7, 8, 1, 0x40, 1, 1, 'x', 0x73, 1, 0,
+			10, 6, 1, 0, 1, 'f', 1, 0,
+			9, 4, 0, 1, 0, 0)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Decode(bytes.NewReader(append(preamble(), tt.body...)))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("invalid value flow: %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestDecodeStartRejectsDuplicateValueAliasThroughInstanceExport(t *testing.T) {
+	buf := append(preamble(),
+		10, 6, 1, 0, 1, 'x', 2, 0x79, // import value 0
+		5, 8, 1, 1, 1, 0, 1, 'v', 2, 0, // inline instance 0 with value 0
+		11, 7, 1, 0, 1, 'i', 5, 0, 0, // export to instance index 1
+		6, 11, 2, 2, 0, 0, 1, 'v', 2, 0, 1, 1, 'v', // alias through both names
+	)
+	_, err := Decode(bytes.NewReader(buf))
+	if err == nil || !strings.Contains(err.Error(), "was already aliased") {
+		t.Fatalf("duplicate instance value alias: %v", err)
 	}
 }
 
@@ -2004,8 +2089,6 @@ func TestDecodeTruncated_Start(t *testing.T) {
 }
 
 func TestDecodeCanonWithOptions(t *testing.T) {
-	buf := preamble()
-	// Section 8: canon with options
 	canonBody := []byte{
 		0x01,       // count = 1
 		0x00,       // kind = lift
@@ -2016,15 +2099,12 @@ func TestDecodeCanonWithOptions(t *testing.T) {
 		0x03, 0x00, // opt[1] kind = memory, idx = 0
 		0x00, // type idx = 0
 	}
-	buf = append(buf, 0x08, byte(len(canonBody)))
-	buf = append(buf, canonBody...)
-
-	c, err := Decode(bytes.NewReader(buf))
+	canons, offset, err := decodeCanonSection(canonBody, 0, uint32(len(canonBody)))
 	if err != nil {
-		t.Fatalf("Decode: %v", err)
+		t.Fatalf("decodeCanonSection: %v", err)
 	}
-	if len(c.Canons) != 1 || len(c.Canons[0].Opts) != 2 {
-		t.Errorf("canon options not decoded")
+	if offset != len(canonBody) || len(canons) != 1 || len(canons[0].Opts) != 2 {
+		t.Errorf("canon options through offset %d not decoded: %+v", offset, canons)
 	}
 }
 
@@ -2362,14 +2442,8 @@ func TestDumpCoreInstancesAndCanons(t *testing.T) {
 	}
 }
 
-func TestCanonWithAllOptTypes(t *testing.T) {
-	buf := preamble()
-	// Section 8: canon with all supported opt types
-	canonBody := []byte{
-		0x01,       // count = 1
-		0x00,       // kind = lift
-		0x00,       // prefix
-		0x00,       // core func idx = 0
+func TestDecodeAllCanonOptTypes(t *testing.T) {
+	optsBody := []byte{
 		0x07,       // opt count = 7
 		0x00,       // utf8
 		0x01,       // utf16
@@ -2378,17 +2452,13 @@ func TestCanonWithAllOptTypes(t *testing.T) {
 		0x04, 0x00, // realloc, idx=0
 		0x05, 0x00, // post-return, idx=0
 		0x06, // async (no index)
-		0x00, // type idx = 0
 	}
-	buf = append(buf, 0x08, byte(len(canonBody)))
-	buf = append(buf, canonBody...)
-
-	c, err := Decode(bytes.NewReader(buf))
+	opts, offset, err := decodeCanonOpts(optsBody, 0)
 	if err != nil {
-		t.Fatalf("Decode: %v", err)
+		t.Fatalf("decodeCanonOpts: %v", err)
 	}
-	if len(c.Canons) != 1 || len(c.Canons[0].Opts) != 7 {
-		t.Errorf("canon with all opts not decoded: %+v", c.Canons[0])
+	if offset != len(optsBody) || len(opts) != 7 {
+		t.Fatalf("decoded %d options through offset %d, want 7 through %d", len(opts), offset, len(optsBody))
 	}
 }
 
@@ -2529,8 +2599,6 @@ func TestInstance_InvalidKind(t *testing.T) {
 }
 
 func TestInstanceWithArgs(t *testing.T) {
-	buf := preamble()
-	// Section 5: instance with arguments
 	instBody := []byte{
 		0x01,      // count = 1
 		0x00,      // kind = instantiate
@@ -2539,18 +2607,15 @@ func TestInstanceWithArgs(t *testing.T) {
 		0x01, 'x', // arg name: a plain label (len=1, "x"), not an externname
 		0x01, 0x00, // arg sortidx: sort=func, idx=0
 	}
-	buf = append(buf, 0x05, byte(len(instBody)))
-	buf = append(buf, instBody...)
-
-	c, err := Decode(bytes.NewReader(buf))
+	instances, _, err := decodeInstanceSection(instBody, 0, uint32(len(instBody)))
 	if err != nil {
-		t.Fatalf("Decode: %v", err)
+		t.Fatalf("decodeInstanceSection: %v", err)
 	}
-	if len(c.Instances) != 1 || len(c.Instances[0].Args) != 1 {
+	if len(instances) != 1 || len(instances[0].Args) != 1 {
 		t.Errorf("instance with args not decoded correctly")
 	}
-	if c.Instances[0].Args[0].Name != "x" {
-		t.Errorf("instance arg name: got %q, want %q", c.Instances[0].Args[0].Name, "x")
+	if instances[0].Args[0].Name != "x" {
+		t.Errorf("instance arg name: got %q, want %q", instances[0].Args[0].Name, "x")
 	}
 }
 
@@ -2592,7 +2657,6 @@ func TestDecodeInstance_TruncatedArgSortidx(t *testing.T) {
 }
 
 func TestDecodeInstance_InlineExports(t *testing.T) {
-	buf := preamble()
 	instBody := []byte{
 		0x01,            // count = 1
 		0x01,            // kind = inline exports
@@ -2600,17 +2664,14 @@ func TestDecodeInstance_InlineExports(t *testing.T) {
 		0x00, 0x01, 'x', // export name: externname kind=0x00, len=1, "x"
 		0x01, 0x00, // export sortidx: sort=func, idx=0
 	}
-	buf = append(buf, 0x05, byte(len(instBody)))
-	buf = append(buf, instBody...)
-
-	c, err := Decode(bytes.NewReader(buf))
+	instances, _, err := decodeInstanceSection(instBody, 0, uint32(len(instBody)))
 	if err != nil {
-		t.Fatalf("Decode: %v", err)
+		t.Fatalf("decodeInstanceSection: %v", err)
 	}
-	if len(c.Instances) != 1 || c.Instances[0].Kind != 0x01 || len(c.Instances[0].Exports) != 1 {
-		t.Fatalf("inline exports not decoded correctly: %+v", c.Instances)
+	if len(instances) != 1 || instances[0].Kind != 0x01 || len(instances[0].Exports) != 1 {
+		t.Fatalf("inline exports not decoded correctly: %+v", instances)
 	}
-	if got := c.Instances[0].Exports[0].Name; got != "x" {
+	if got := instances[0].Exports[0].Name; got != "x" {
 		t.Errorf("inline export name: got %q, want %q", got, "x")
 	}
 }
@@ -2753,6 +2814,8 @@ func TestReadSortidxTruncated(t *testing.T) {
 		{"empty", nil},
 		{"core sort, missing discriminator", []byte{0x00}},
 		{"non-core sort, missing index", []byte{0x01}},
+		{"invalid component sort", []byte{0x06, 0x00}},
+		{"invalid core sort", []byte{0x00, 0x05, 0x00}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

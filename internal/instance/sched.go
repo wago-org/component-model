@@ -1,6 +1,14 @@
 package instance
 
-import "errors"
+import (
+	"context"
+	"errors"
+	"runtime"
+	"sync"
+	"sync/atomic"
+
+	api "github.com/wago-org/component-model/internal/engine"
+)
 
 // errAsyncDeadlock is the single-threaded translation of canon_lift's
 // sync-caller loop's trap_if(not candidates) (definitions.py ~2200): the
@@ -20,7 +28,15 @@ var errAsyncDeadlock = errors.New("async deadlock: no runnable work")
 // async lower's WAIT drive on the caller side can resume the callee's
 // parked task.
 type sched struct {
-	runq []schedThunk
+	callMu                sync.Mutex
+	lifetimeMu            sync.Mutex
+	closing               bool
+	pending               atomic.Pointer[PendingCall]
+	runq                  []schedThunk
+	sameInvocationReentry atomic.Pointer[api.SameInvocationReentryScope]
+	invokeDepth           int
+	spawnedThreads        int
+	liveGoroutines        int
 
 	// pumping is true while a thunk from runq -- or a parked task's
 	// resumeReady -- is executing. AsyncCall.Resolve checks it to tell
@@ -34,7 +50,8 @@ type sched struct {
 	// in registration order -- step resumes the first one whose ready()
 	// predicate holds, which is the deterministic profile's own resume
 	// order (plan §6's random.choice -> first monkeypatch).
-	parked []parkedTask
+	parked              []parkedTask
+	parkedNativeThreads int
 
 	// instantiating is true while the root Instantiate is running core-module
 	// start functions (docs/component-model-async-stackful-design.md §4.3).
@@ -45,13 +62,116 @@ type sched struct {
 	instantiating bool
 }
 
+func (s *sched) takeIdleReentryLocked() *api.SameInvocationReentryScope {
+	if s.invokeDepth != 0 || s.spawnedThreads != 0 || s.liveGoroutines != 0 {
+		return nil
+	}
+	scope := s.sameInvocationReentry.Load()
+	s.sameInvocationReentry.Store(nil)
+	return scope
+}
+
+func (s *sched) beginInvocationContext(ctx context.Context, create bool) (context.Context, bool) {
+	if !create && s.sameInvocationReentry.Load() == nil {
+		return ctx, false
+	}
+	s.lifetimeMu.Lock()
+	scope := s.sameInvocationReentry.Load()
+	if create && scope == nil {
+		scope = api.NewSameInvocationReentryScope()
+		s.sameInvocationReentry.Store(scope)
+	}
+	if scope == nil {
+		s.lifetimeMu.Unlock()
+		return ctx, false
+	}
+	s.invokeDepth++
+	ctx = scope.Context(ctx)
+	s.lifetimeMu.Unlock()
+	return ctx, true
+}
+
+func (s *sched) endInvocation() {
+	s.lifetimeMu.Lock()
+	s.invokeDepth--
+	scope := s.takeIdleReentryLocked()
+	s.lifetimeMu.Unlock()
+	if scope != nil {
+		scope.Close()
+	}
+}
+
+func (s *sched) beginLiveGoroutine() {
+	s.lifetimeMu.Lock()
+	s.liveGoroutines++
+	s.lifetimeMu.Unlock()
+}
+
+func (s *sched) endLiveGoroutine() {
+	s.lifetimeMu.Lock()
+	s.liveGoroutines--
+	scope := s.takeIdleReentryLocked()
+	s.lifetimeMu.Unlock()
+	if scope != nil {
+		scope.Close()
+	}
+}
+
+func (s *sched) beginSpawnedThread() {
+	s.lifetimeMu.Lock()
+	s.spawnedThreads++
+	s.lifetimeMu.Unlock()
+}
+
+func (s *sched) endSpawnedThread() {
+	s.lifetimeMu.Lock()
+	s.spawnedThreads--
+	scope := s.takeIdleReentryLocked()
+	s.lifetimeMu.Unlock()
+	if scope != nil {
+		scope.Close()
+	}
+}
+
+func (s *sched) sameInvocationContext(ctx context.Context, create bool) context.Context {
+	if !create && s.sameInvocationReentry.Load() == nil {
+		return ctx
+	}
+	s.lifetimeMu.Lock()
+	scope := s.sameInvocationReentry.Load()
+	if create && scope == nil {
+		scope = api.NewSameInvocationReentryScope()
+		s.sameInvocationReentry.Store(scope)
+	}
+	if scope != nil {
+		ctx = scope.Context(ctx)
+	}
+	s.lifetimeMu.Unlock()
+	return ctx
+}
+
 // parkedTask is what sched can park/resume: a callback guestTask (its parked
 // state is plain Go fields) or a stackfulTask (its parked state is a live
 // goroutine blocked on its resume channel) --
 // docs/component-model-async-stackful-design.md §3.
 type parkedTask interface {
+	ownerTask() *task
 	ready() bool
+	voluntarilyYielded() bool
 	resumeReady() error
+}
+
+// readyForInstance returns the first candidate the reference canon_lift
+// sync-driver loop may run for in. Ready work from a sibling component
+// instance cannot lend its native stack to this call.
+func (s *sched) readyForInstance(in *Instance) parkedTask {
+	for _, parked := range s.parked {
+		owner := parked.ownerTask()
+		if owner != nil && owner.inst == in && parked.ready() {
+			return parked
+		}
+	}
+	return nil
 }
 
 // schedThunk is one runq entry: exactly one of fe/fv is set. Storing both as
@@ -67,11 +187,22 @@ type schedThunk struct {
 	fv func()
 }
 
-func (t schedThunk) run() error {
+func (t schedThunk) run() (err error) {
 	if t.fv != nil {
 		t.fv()
 		return nil
 	}
+	// Posted host work can trap while copying a value into guest memory.
+	// Preserve the trap as a call error after the native callback has returned.
+	defer func() {
+		if value := recover(); value != nil {
+			e, ok := value.(error)
+			if _, bug := value.(runtime.Error); !ok || bug {
+				panic(value)
+			}
+			err = e
+		}
+	}()
 	return t.fe()
 }
 
@@ -94,7 +225,10 @@ func (s *sched) park(pt parkedTask) { s.parked = append(s.parked, pt) }
 func (s *sched) unpark(pt parkedTask) {
 	for i, p := range s.parked {
 		if p == pt {
-			s.parked = append(s.parked[:i], s.parked[i+1:]...)
+			last := len(s.parked) - 1
+			copy(s.parked[i:], s.parked[i+1:])
+			s.parked[last] = nil
+			s.parked = s.parked[:last]
 			return
 		}
 	}
@@ -104,6 +238,10 @@ func (s *sched) unpark(pt parkedTask) {
 // the first ready parked task. progressed=false means neither had any
 // work to do.
 func (s *sched) step() (progressed bool, err error) {
+	return s.stepReady(true)
+}
+
+func (s *sched) stepReady(runVoluntaryYields bool) (progressed bool, err error) {
 	if len(s.runq) > 0 {
 		th := s.runq[0]
 		// Shift the remaining entries down in place (not s.runq[1:]) so the
@@ -115,20 +253,37 @@ func (s *sched) step() (progressed bool, err error) {
 		n := copy(s.runq, s.runq[1:])
 		s.runq[n] = schedThunk{} // drop the trailing duplicate's func refs
 		s.runq = s.runq[:n]
+		wasPumping := s.pumping
 		s.pumping = true
 		err = th.run()
-		s.pumping = false
+		s.pumping = wasPumping
 		return true, err
 	}
 	for _, pt := range s.parked {
-		if pt.ready() {
+		if (runVoluntaryYields || !pt.voluntarilyYielded()) && pt.ready() {
+			wasPumping := s.pumping
 			s.pumping = true
 			err = pt.resumeReady()
-			s.pumping = false
+			s.pumping = wasPumping
 			return true, err
 		}
 	}
 	return false, nil
+}
+
+// resumeSpecific resumes pt without selecting any other ready task. This is
+// the continuation handoff used when a rendezvous wakes a known synchronous
+// stream/future waiter. Preserve an outer pumping scope when the handoff is
+// nested inside another scheduler-resumed task.
+func (s *sched) resumeSpecific(pt parkedTask) (bool, error) {
+	if pt == nil || !s.isParked(pt) || !pt.ready() {
+		return false, nil
+	}
+	wasPumping := s.pumping
+	s.pumping = true
+	err := pt.resumeReady()
+	s.pumping = wasPumping
+	return true, err
 }
 
 // drive pumps the queue FIFO until pred holds. An empty queue with pred
@@ -154,10 +309,19 @@ func (s *sched) drive(pred func() bool) error {
 // import completion). Unlike drive, an empty runq with pred still false is NOT
 // an error here (that "deadlock" is exactly the point where CallAsync hands
 // control back to the host).
-func (s *sched) driveToQuiescence(pred func() bool) (done bool, err error) {
-	for {
+func (s *sched) driveToQuiescence(pred func() bool, pollExternal func() error) (done bool, err error) {
+	const localStepBudget = 64
+	for steps := 0; ; steps++ {
 		if pred() {
 			return true, nil
+		}
+		if steps == localStepBudget {
+			// A runnable guest can yield indefinitely. Do not let it postpone
+			// host completions or cancellation until the run queue goes idle.
+			if err := pollExternal(); err != nil {
+				return false, err
+			}
+			steps = 0
 		}
 		progressed, e := s.step()
 		if e != nil {
@@ -169,20 +333,14 @@ func (s *sched) driveToQuiescence(pred func() bool) (done bool, err error) {
 	}
 }
 
-// drainReady runs every already-ready parked task (and any thunks their
-// progress enqueues) to quiescence -- the reference Store.tick loop's
-// "keep ticking after the sync caller's own task completes" behavior
-// (Feature 1, docs/component-model-async-final3-fable.md §1.5), so e.g.
-// sync-streams' promoted $C.get/$C.set run to EXIT (and their segment
-// goroutines exit) before the host-entry invoke that drove $D returns.
-// Stops at the first no-progress round; permanently-unready tasks stay
-// parked (they may legitimately wake on a LATER invoke -- reference threads
-// persist across ticks) and are reaped only at Close/an invoke error path.
-// A no-op whenever nothing is ready, so every currently-green suite where
-// the drive already quiesced everything sees zero behavior change.
+// drainReady dispatches completions and event-driven tasks before returning
+// to a caller that no longer needs the scheduler. A voluntary yield alone
+// is not progress toward quiescence: a runnable background task may yield
+// forever. Keep such tasks parked for the next regular scheduler drive.
+
 func (s *sched) drainReady() error {
 	for {
-		progressed, err := s.step()
+		progressed, err := s.stepReady(false)
 		if err != nil {
 			return err
 		}
@@ -218,9 +376,10 @@ func (s *sched) pumpSnapshot() error {
 		if !s.isParked(pt) || !pt.ready() {
 			continue
 		}
+		wasPumping := s.pumping
 		s.pumping = true
 		err := pt.resumeReady()
-		s.pumping = false
+		s.pumping = wasPumping
 		if err != nil {
 			return err
 		}

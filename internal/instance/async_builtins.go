@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 
 	"github.com/wago-org/component-model/internal/abi"
 	"github.com/wago-org/component-model/internal/binary"
@@ -29,9 +28,11 @@ import (
 // trap_if(!task.inst.may_leave) prologue (every async builtin in §1.5 opens
 // with it), shared by all five builtins below.
 func requireActiveTask(in *Instance, builtin string) *task {
-	if !in.mayLeave { // trap_if(!may_leave)
-		panic(fmt.Errorf("component/instance: %s: instance may not be left right now", builtin))
-	}
+	requireMayLeave(in, builtin)
+	return currentBuiltinTask(in, builtin)
+}
+
+func currentBuiltinTask(in *Instance, builtin string) *task {
 	t := in.activeTask
 	if t == nil {
 		panic(fmt.Errorf("component/instance: %s: called outside an active async task", builtin))
@@ -64,7 +65,7 @@ func requireActiveTask(in *Instance, builtin string) *task {
 // re-derive it.
 func blockingTask(in *Instance, builtin string) (t *task, blk taskBlocker) {
 	t = in.activeTask
-	if t == nil || t.syncImplicit { // the spec's sync-task-block trap
+	if t == nil || t.syncImplicit && in.activeThread == nil { // the spec's sync-task-block trap
 		panic(fmt.Errorf("component/instance: %s: cannot block a synchronous task before returning", builtin))
 	}
 	// design docs/component-model-async-threads-design-fable.md §5.2: prefer
@@ -120,9 +121,10 @@ func activeBlocker(in *Instance) taskBlocker {
 // each assert passes; a plain sync-only component that binds none of those
 // canons (e.g. stream_phase2_acceptance_test.go's guest-writes/host-reads
 // shapes) stays activeTask == nil and keeps nested-driving exactly as
-// before.
+// before. A task installed only for a potentially blocking copy instead
+// checks whether the operation actually needs to wait at the copy site.
 func requireNotSyncImplicit(in *Instance, builtin string) taskBlocker {
-	if t := in.activeTask; t != nil && t.syncImplicit {
+	if t := in.activeTask; t != nil && t.syncImplicit && in.syncTaskNeeded {
 		panic(fmt.Errorf("component/instance: %s: cannot block a synchronous task before returning", builtin))
 	}
 	return activeBlocker(in)
@@ -131,12 +133,10 @@ func requireNotSyncImplicit(in *Instance, builtin string) taskBlocker {
 // requireMayLeave resolves the reference's current_instance() prologue's
 // trap_if(!may_leave), shared by the handle-table async builtins that operate
 // on the instance's table rather than a specific task (waitable-set.*,
-// waitable.join, subtask.drop -- all use current_instance(), not
-// current_task()). may_leave is always true in this milestone (nothing
-// toggles it false yet); the gate is wired for Phase 3.
+// waitable.join, subtask.drop -- all use current_instance()).
 func requireMayLeave(in *Instance, builtin string) {
 	if !in.mayLeave {
-		panic(fmt.Errorf("component/instance: %s: instance may not be left right now", builtin))
+		panic(fmt.Errorf("component/instance: %s: cannot leave component instance", builtin))
 	}
 }
 
@@ -148,7 +148,11 @@ func waitableSetNewHostFunc(in *Instance) hostFuncDef {
 		requireMayLeave(in, "waitable-set.new")
 		ws := &waitableSet{}
 		ws.elems = ws.elemsBuf[:0] // see elemsBuf's doc: avoids join()'s first-append allocation for the common single-member set
-		stack[0] = uint64(in.resources.addEntry(ws))
+		handle, err := in.resources.addEntry(ws)
+		if err != nil {
+			panic(err)
+		}
+		stack[0] = uint64(handle)
 	})
 	return hostFuncDef{fn: fn, params: nil, results: []api.ValueType{api.ValueTypeI32}}
 }
@@ -204,10 +208,13 @@ func storeEvent(mod api.Module, builtin string, ptr uint32, ev eventTuple) event
 // it -- see task.go's requestCancellation doc); it is instead a genuinely
 // PENDING_CANCEL task whose own drive predicate below picks the
 // cancellation up at the next scheduler check.
-func waitableSetWaitHostFunc(in *Instance, canon binary.Canon) hostFuncDef {
+func waitableSetWaitHostFunc(in *Instance, canon binary.Canon, memory api.Module) hostFuncDef {
 	in.syncTaskNeeded = true
 	cancellable := canon.Cancellable
-	fn := api.GoModuleFunc(func(_ context.Context, mod api.Module, stack []uint64) {
+	fn := api.GoModuleFunc(func(ctx context.Context, mod api.Module, stack []uint64) {
+		if memory != nil {
+			mod = memory
+		}
 		requireMayLeave(in, "waitable-set.wait")
 		si := api.DecodeU32(stack[0])
 		ptr := api.DecodeU32(stack[1])
@@ -229,7 +236,7 @@ func waitableSetWaitHostFunc(in *Instance, canon binary.Canon) hostFuncDef {
 			// shared scheduler (invokeStackful/invokeAsyncCallback map
 			// errAsyncDeadlock to the spec's exact trap text).
 			ws.numWaiting++
-			cancelled := blk.block(pred, cancellable)
+			cancelled := blk.block(blockCondition{ready: pred, callback: ctx}, cancellable)
 			ws.numWaiting--
 			if cancelled || (cancellable && t.deliverPendingCancel(true)) {
 				ev = eventTuple{code: eventTaskCancelled}
@@ -243,7 +250,7 @@ func waitableSetWaitHostFunc(in *Instance, canon binary.Canon) hostFuncDef {
 			ws.numWaiting--
 			if err != nil {
 				if errors.Is(err, errAsyncDeadlock) {
-					panic(fmt.Errorf("component/instance: waitable-set.wait: deadlock: waitable-set %d has no pending event and the run queue is empty; an import resolved externally requires CallAsync (not yet implemented)", si))
+					panic(fmt.Errorf("component/instance: waitable-set.wait: deadlock: waitable-set %d has no pending event and the run queue is empty", si))
 				}
 				panic(fmt.Errorf("component/instance: waitable-set.wait: %w", err))
 			}
@@ -264,10 +271,13 @@ func waitableSetWaitHostFunc(in *Instance, canon binary.Canon) hostFuncDef {
 // instead of driving the scheduler. The poll(cancellable) prologue (~834):
 // if cancellable and a cancellation is deliverable, TASK_CANCELLED is
 // returned immediately, before even checking the set.
-func waitableSetPollHostFunc(in *Instance, canon binary.Canon) hostFuncDef {
+func waitableSetPollHostFunc(in *Instance, canon binary.Canon, memory api.Module) hostFuncDef {
 	in.syncTaskNeeded = true
 	cancellable := canon.Cancellable
 	fn := api.GoModuleFunc(func(_ context.Context, mod api.Module, stack []uint64) {
+		if memory != nil {
+			mod = memory
+		}
 		requireMayLeave(in, "waitable-set.poll")
 		si := api.DecodeU32(stack[0])
 		ptr := api.DecodeU32(stack[1])
@@ -391,7 +401,7 @@ func taskCancelHostFuncGraph(in *Instance) hostFuncDef {
 // subtask.cancel and stream/future cancel alike.
 func subtaskCancelHostFuncGraph(in *Instance, canon binary.Canon) hostFuncDef {
 	async := canon.Async
-	fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
+	fn := api.GoModuleFunc(func(ctx context.Context, _ api.Module, stack []uint64) {
 		requireMayLeave(in, "subtask.cancel")
 		// The SYNC (non-async) variant needs requireNotSyncImplicit's
 		// classification (its own doc; design docs/component-model-async-
@@ -419,12 +429,20 @@ func subtaskCancelHostFuncGraph(in *Instance, canon binary.Canon) hostFuncDef {
 		if st.cancellationRequested { // trap_if(subtask.cancellation_requested)
 			panic(fmt.Errorf("component/instance: subtask.cancel: handle %d: cancellation already requested", i))
 		}
-		if st.inWaitableSet() && !async { // trap_if(in_waitable_set() and not async_)
-			panic(fmt.Errorf("component/instance: subtask.cancel: handle %d: waitable cannot be used synchronously while added to a waitable set", i))
+		if st.inWaitableSet() {
+			panic(fmt.Errorf("component/instance: subtask.cancel: handle %d: subtask belongs to a waitable set", i))
 		}
 
 		if !st.resolved() {
 			st.cancellationRequested = true
+			// The cancellation callback can reenter this instance. Reserve
+			// the event before running it so a reentrant join cannot claim it.
+			st.syncWaiter = true
+			wasPumping := in.sched.pumping
+			defer func() {
+				st.syncWaiter = false
+				in.sched.pumping = wasPumping
+			}()
 			if st.hasOnCancel() { // false only for a host import with no OnCancel hook (§2.4)
 				// Bracket with sched.pumping exactly like sched.step's own
 				// thunk/resumeReady dispatch (sched.go): st.runOnCancel runs
@@ -446,7 +464,7 @@ func subtaskCancelHostFuncGraph(in *Instance, canon binary.Canon) hostFuncDef {
 				// itself would be.
 				in.sched.pumping = true
 				cerr := st.runOnCancel()
-				in.sched.pumping = false
+				in.sched.pumping = wasPumping
 				if cerr != nil {
 					panic(fmt.Errorf("component/instance: subtask.cancel: %w", cerr))
 				}
@@ -466,17 +484,14 @@ func subtaskCancelHostFuncGraph(in *Instance, canon binary.Canon) hostFuncDef {
 				// syncImplicit case already trapped above, at earlyBlk's
 				// resolution).
 				blk := earlyBlk
-				st.syncWaiter = true
 				if blk != nil {
-					blk.block(st.hasPendingEvent, false)
+					blk.block(blockCondition{ready: st.hasPendingEvent, callback: ctx}, false)
 				} else if derr := in.sched.drive(st.hasPendingEvent); derr != nil {
-					st.syncWaiter = false
 					if errors.Is(derr, errAsyncDeadlock) {
 						panic(fmt.Errorf("component/instance: subtask.cancel: deadlock: subtask %d's synchronous cancel is waiting on a subtask that nothing can resolve", i))
 					}
 					panic(fmt.Errorf("component/instance: subtask.cancel: %w", derr))
 				}
-				st.syncWaiter = false
 			}
 		}
 		// Resolved-with-undelivered-event fast path (~2473-2474) falls
@@ -498,8 +513,13 @@ func subtaskCancelHostFuncGraph(in *Instance, canon binary.Canon) hostFuncDef {
 // at bind time from canon.TaskReturnResult; the task it operates on is
 // resolved at CALL time (in.activeTask), since -- unlike a lift's own core
 // func -- task.return is not statically tied to one export.
-func taskReturnHostFuncGraph(in *Instance, canon binary.Canon) (hostFuncDef, error) {
+func taskReturnHostFuncGraph(in *Instance, canon binary.Canon, memory api.Module) (hostFuncDef, error) {
 	in.syncTaskNeeded = true
+	encoding := canonStringEncoding(canon)
+	var resultMemory api.Memory
+	if memory != nil {
+		resultMemory = memory.Memory()
+	}
 	resolve := in.resolve
 	resultRefs := funcResultTypeRefs(binary.FuncDesc{Results: canon.TaskReturnResult})
 	if len(resultRefs) > 1 {
@@ -530,13 +550,25 @@ func taskReturnHostFuncGraph(in *Instance, canon binary.Canon) (hostFuncDef, err
 	}
 
 	fn := api.GoModuleFunc(func(_ context.Context, mod api.Module, stack []uint64) {
+		if memory != nil {
+			mod = memory
+		}
 		t := requireActiveTask(in, "task.return")
 		if t.syncImplicit { // trap_if(not task.opts.async_), definitions.py ~2383
 			panic(fmt.Errorf("component/instance: task.return: called on a synchronous task"))
 		}
-		if resultType != nil && t.be != nil && !reflect.DeepEqual(resultType, t.be.resultType) {
-			// trap_if(result_type != task.ft.result)
-			panic(fmt.Errorf("component/instance: task.return: result type does not match the active task's declared result type"))
+		var expectedMemory api.Memory
+		if t.be != nil {
+			expectedMemory = t.be.memory
+		}
+		resultNeedsMemory := resultType != nil && (spills || usesMemory(resultType, resolve))
+		// A memory-free task.return may omit the lift's otherwise-selected
+		// memory. If task.return does select one (or the result representation
+		// requires it), it must be the exact same runtime memory instance.
+		sameMemory := !resultNeedsMemory && resultMemory == nil || api.SameMemory(resultMemory, expectedMemory)
+		sameType := t.be == nil || equalElementTypes(in, resolve, resultType, t.inst, t.be.resolve, t.be.resultType, 0)
+		if t.be != nil && (encoding != t.be.encoding || !sameMemory || !sameType) {
+			panic(fmt.Errorf("component/instance: task.return: invalid task.return signature and/or options for current task"))
 		}
 
 		var result []abi.Value
@@ -547,7 +579,7 @@ func taskReturnHostFuncGraph(in *Instance, canon binary.Canon) (hostFuncDef, err
 					panic(fmt.Errorf("component/instance: task.return: result flattens beyond %d core value(s) and requires linear memory, but the core module exports no memory", abi.MaxFlatParams))
 				}
 				ptr := api.DecodeU32(stack[0])
-				val, err := abi.Load(mem, ptr, resultType, resolve)
+				val, err := encoding.Load(mem, ptr, resultType, resolve)
 				if err != nil {
 					panic(fmt.Errorf("component/instance: task.return: load spilled result: %w", err))
 				}
@@ -564,13 +596,19 @@ func taskReturnHostFuncGraph(in *Instance, canon binary.Canon) (hostFuncDef, err
 				for i, k := range flatKinds {
 					coreVals[i] = abi.CoreValue{Kind: k, Bits: stack[i]}
 				}
-				val, err := abi.LiftFlat(coreVals, resultType, resolve, mem)
+				val, err := encoding.LiftFlat(coreVals, resultType, resolve, mem)
 				putCoreValueSlice(coreValsPtr)
 				if err != nil {
 					panic(fmt.Errorf("component/instance: task.return: lift result: %w", err))
 				}
 				t.resultBuf[0] = val
 				result = t.resultBuf[:1]
+			}
+		}
+
+		if t.be != nil && len(result) != 0 {
+			if err := t.inst.validateExportResultHandles(t.be, result[0], "task.return"); err != nil {
+				panic(err)
 			}
 		}
 
@@ -608,7 +646,7 @@ func contextGetHostFuncGraph(in *Instance, canon binary.Canon) (hostFuncDef, err
 	}
 	slot := canon.Slot
 	fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
-		t := requireActiveTask(in, "context.get")
+		t := currentBuiltinTask(in, "context.get")
 		if int(slot) >= len(t.ctxStorage) { // assert(i < len(thread.storage))
 			panic(fmt.Errorf("component/instance: context.get: slot %d out of range (storage has %d slot(s))", slot, len(t.ctxStorage)))
 		}
@@ -628,7 +666,7 @@ func contextSetHostFuncGraph(in *Instance, canon binary.Canon) (hostFuncDef, err
 	}
 	slot := canon.Slot
 	fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
-		t := requireActiveTask(in, "context.set")
+		t := currentBuiltinTask(in, "context.set")
 		if int(slot) >= len(t.ctxStorage) { // assert(i < len(thread.storage))
 			panic(fmt.Errorf("component/instance: context.set: slot %d out of range (storage has %d slot(s))", slot, len(t.ctxStorage)))
 		}
@@ -645,24 +683,30 @@ func contextSetHostFuncGraph(in *Instance, canon binary.Canon) (hostFuncDef, err
 // and the design doc's §4 point 5 "vintage drift").
 func backpressureIncHostFuncGraph(in *Instance) hostFuncDef {
 	in.syncTaskNeeded = true
-	fn := api.GoModuleFunc(func(context.Context, api.Module, []uint64) {
-		requireActiveTask(in, "backpressure.inc")
+	fn := api.GoVoidFunc(func() error {
+		if in.activeTask == nil {
+			return fmt.Errorf("component/instance: backpressure.inc: called outside an active async task")
+		}
 		in.backpressure++
 		if in.backpressure == 1<<16 { // trap_if(inst.backpressure == 2**16)
-			panic(fmt.Errorf("component/instance: backpressure.inc: counter overflow (2^16)"))
+			return fmt.Errorf("component/instance: backpressure.inc: counter overflow (2^16)")
 		}
+		return nil
 	})
 	return hostFuncDef{fn: fn, params: nil, results: nil}
 }
 
 func backpressureDecHostFuncGraph(in *Instance) hostFuncDef {
 	in.syncTaskNeeded = true
-	fn := api.GoModuleFunc(func(context.Context, api.Module, []uint64) {
-		requireActiveTask(in, "backpressure.dec")
+	fn := api.GoVoidFunc(func() error {
+		if in.activeTask == nil {
+			return fmt.Errorf("component/instance: backpressure.dec: called outside an active async task")
+		}
 		in.backpressure--
 		if in.backpressure < 0 { // trap_if(inst.backpressure < 0)
-			panic(fmt.Errorf("component/instance: backpressure.dec: counter underflow"))
+			return fmt.Errorf("component/instance: backpressure.dec: counter underflow")
 		}
+		return nil
 	})
 	return hostFuncDef{fn: fn, params: nil, results: nil}
 }

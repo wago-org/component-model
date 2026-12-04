@@ -8,6 +8,7 @@ import (
 	"math"
 
 	"github.com/wago-org/component-model/internal/leb128"
+	corewasm "github.com/wago-org/wago/src/core/compiler/wasm"
 )
 
 // Component preamble constants (per WebAssembly/component-model spec).
@@ -82,7 +83,66 @@ func DecodeWithLimits(r io.Reader, limits DecodeLimits) (*Component, error) {
 		return nil, fmt.Errorf("component input byte limit exceeded: got more than %d byte(s)", limits.MaxInputBytes)
 	}
 
-	return decodeComponent(buf, limits, &decodeBudget{}, 0)
+	return decodeComponent(buf, limits, &decodeBudget{}, 0, nil)
+}
+
+// DecodeBytes parses source already held in memory.
+func DecodeBytes(src []byte) (*Component, error) {
+	limits := DefaultDecodeLimits
+	if uint64(len(src)) > limits.MaxInputBytes {
+		return nil, fmt.Errorf("component input byte limit exceeded: got more than %d byte(s)", limits.MaxInputBytes)
+	}
+	return decodeComponent(src, limits, &decodeBudget{}, 0, nil)
+}
+
+// ReadExports reads top-level exports without decoding nested modules,
+// component declarations, or Canonical ABI adapters.
+func ReadExports(src []byte) ([]Export, error) {
+	return readTopLevelExterns(src, 11, "export", decodeExportSection, func(item Export) string { return item.Name })
+}
+
+// ReadImports reads top-level imports without decoding nested definitions.
+func ReadImports(src []byte) ([]Import, error) {
+	return readTopLevelExterns(src, 10, "import", decodeImportSection, func(item Import) string { return item.Name })
+}
+
+func readTopLevelExterns[T any](src []byte, sectionID byte, sectionName string, decode func([]byte, int, uint32) ([]T, int, error), name func(T) string) ([]T, error) {
+	limits := DefaultDecodeLimits
+	if uint64(len(src)) > limits.MaxInputBytes {
+		return nil, fmt.Errorf("component input byte limit exceeded: got more than %d byte(s)", limits.MaxInputBytes)
+	}
+	off, err := readPreamble(src)
+	if err != nil {
+		return nil, err
+	}
+	var externs []T
+	var names externNameSet
+	for sections := uint64(0); off < len(src); sections++ {
+		if sections >= limits.MaxSections {
+			return nil, fmt.Errorf("component section limit exceeded: more than %d section(s)", limits.MaxSections)
+		}
+		id, size, payload, end, err := readSection(src, off)
+		if err != nil {
+			return nil, err
+		}
+		if id == sectionID {
+			items, next, err := decode(src[:end], payload, size)
+			if err != nil {
+				return nil, err
+			}
+			if next != end {
+				return nil, fmt.Errorf("%s section: expected %d bytes but read %d", sectionName, size, next-payload)
+			}
+			for _, item := range items {
+				if err := names.add(sectionName, name(item)); err != nil {
+					return nil, err
+				}
+			}
+			externs = append(externs, items...)
+		}
+		off = end
+	}
+	return externs, nil
 }
 
 type decodeBudget struct{ sections uint64 }
@@ -111,287 +171,616 @@ func readBoundedVecCount(buf []byte, off int, minElementBytes uint64) (uint32, i
 	return count, after, nil
 }
 
-func decodeComponent(buf []byte, limits DecodeLimits, budget *decodeBudget, depth uint32) (*Component, error) {
-	if depth > limits.MaxDepth {
-		return nil, fmt.Errorf("component nesting depth %d exceeds limit %d", depth, limits.MaxDepth)
-	}
+func readPreamble(buf []byte) (int, error) {
 	offset := 0
 
 	// Validate magic number.
 	if len(buf) < 4 || !bytes.Equal(buf[:4], magic) {
-		return nil, ErrInvalidMagicNumber
+		return 0, ErrInvalidMagicNumber
 	}
 	offset = 4
 
 	// Validate component version (0x0d 0x00).
 	if len(buf) < offset+2 || !bytes.Equal(buf[offset:offset+2], componentVersion) {
-		return nil, ErrInvalidVersion
+		return 0, ErrInvalidVersion
 	}
 	offset += 2
 
 	// Validate component layer (0x01 0x00).
 	if len(buf) < offset+2 || !bytes.Equal(buf[offset:offset+2], componentLayer) {
-		return nil, ErrInvalidLayer
+		return 0, ErrInvalidLayer
 	}
-	offset += 2
+	return offset + 2, nil
+}
 
-	c := &Component{}
+func readSection(buf []byte, offset int) (id byte, size uint32, payload, end int, err error) {
+	id = buf[offset]
+	offset++
+	size, n, err := leb128.LoadUint32(buf[offset:])
+	if err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("section %s: read size: %w", sectionIDName(id), err)
+	}
+	offset += int(n)
+	if uint64(size) > uint64(len(buf)-offset) {
+		return 0, 0, 0, 0, fmt.Errorf("section %s: %w", sectionIDName(id), ErrTruncatedBinary)
+	}
+	return id, size, offset, offset + int(size), nil
+}
 
-	// Parse sections. Unlike core wasm, component sections may appear in any
-	// order and the same section id may occur multiple times (e.g. several
-	// type sections interleaved with module/instance/alias sections), so there
-	// is no section-order constraint to enforce and results accumulate.
+func decodeComponent(buf []byte, limits DecodeLimits, budget *decodeBudget, depth uint32, outer *componentOuterScope) (*Component, error) {
+	if depth > limits.MaxDepth {
+		return nil, fmt.Errorf("component nesting depth %d exceeds limit %d", depth, limits.MaxDepth)
+	}
+	offset, err := readPreamble(buf)
+	if err != nil {
+		return nil, err
+	}
+
+	c := &Component{outerScope: outer}
+	state := componentDecodeState{component: c, depth: depth, outer: outer}
+	// Sections can repeat and interleave. The state keeps names and types
+	// visible across all sections in this component, in declaration order.
 	for offset < len(buf) {
 		budget.sections++
 		if budget.sections > limits.MaxSections {
 			return nil, fmt.Errorf("component section limit exceeded: more than %d section(s)", limits.MaxSections)
 		}
-		sectionID := buf[offset]
-		offset++
-
-		// Read section size as LEB128.
-		sectionSize, n, err := leb128.LoadUint32(buf[offset:])
+		id, size, start, end, err := readSection(buf, offset)
 		if err != nil {
-			return nil, fmt.Errorf("section %s: read size: %w", sectionIDName(sectionID), err)
+			return nil, err
 		}
-		offset += int(n)
-
-		sectionStart := offset
-		// Every section decoder must see only its declared payload. Besides
-		// producing better truncation errors, this prevents a malformed vector
-		// count from borrowing bytes from the following section to justify an
-		// allocation.
-		if uint64(sectionSize) > uint64(len(buf)-offset) {
-			return nil, fmt.Errorf("section %s: %w", sectionIDName(sectionID), ErrTruncatedBinary)
-		}
-		sectionEnd := offset + int(sectionSize)
-		sectionBuf := buf[:sectionEnd]
-
-		// Dispatch on section ID.
-		switch sectionID {
-		case 0: // Custom
-			// Skip custom sections entirely for M1. Bounds-check the claimed
-			// size against the remaining buffer so a truncated custom
-			// section fails loud instead of silently truncating the
-			// component (the section-size mismatch check below can't catch
-			// this case, since it compares bytesRead against sectionSize,
-			// and here bytesRead is unconditionally set equal to sectionSize).
-			c.RawSections = append(c.RawSections, RawSection{ID: sectionID, Size: sectionSize})
-			offset += int(sectionSize)
-
-		case 1: // Core Module section
-			newOffset, err := decodeCoreModuleSection(sectionBuf, offset, sectionStart, sectionSize)
-			if err != nil {
-				return nil, fmt.Errorf("core module section: %w", err)
-			}
-			offset = newOffset
-			// Record the module's byte range
-			c.CoreModules = append(c.CoreModules, CoreModule{
-				Offset: sectionStart,
-				Size:   int(sectionSize),
-			})
-
-		case 2: // Core Instance section
-			coreInstances, newOffset, err := decodeCoreInstanceSection(sectionBuf, offset, sectionSize)
-			if err != nil {
-				return nil, fmt.Errorf("core instance section: %w", err)
-			}
-			offset = newOffset
-			c.CoreInstances = append(c.CoreInstances, coreInstances...)
-
-		case 3: // Core Type section (not yet implemented)
-			return nil, fmt.Errorf("section %s: %w", sectionIDName(sectionID), ErrUnsupportedSection)
-
-		case 4: // Component section: a fully embedded nested component.
-			// Per Binary.md, section_4(<component>) carries a *complete*
-			// component binary (preamble included), so it recurses through
-			// decodeComponent unchanged rather than through Decode (which
-			// would re-read the whole buffer via io.ReadAll).
-			nested, err := decodeComponent(buf[offset:offset+int(sectionSize)], limits, budget, depth+1)
+		if id == 4 { // Component section contains a complete nested binary.
+			nested, err := decodeComponent(buf[start:end], limits, budget, depth+1, state.snapshot())
 			if err != nil {
 				return nil, fmt.Errorf("nested component[%d]: %w", len(c.NestedComponents), err)
 			}
 			c.NestedComponents = append(c.NestedComponents, nested)
-			offset += int(sectionSize)
-
-		case 5: // Instance section
-			instances, newOffset, err := decodeInstanceSection(sectionBuf, offset, sectionSize)
-			if err != nil {
-				return nil, fmt.Errorf("instance section: %w", err)
-			}
-			offset = newOffset
-			instanceBase := uint32(len(c.Instances))
-			c.Instances = append(c.Instances, instances...)
-			// Every instance definition occupies the next index in the
-			// component's instance index space, interleaved with instance
-			// imports, instance aliases and (critically) instance exports --
-			// see componentinstancespace.go.
-			for j := range instances {
-				c.ComponentInstanceSpace = append(c.ComponentInstanceSpace, ComponentInstanceSpaceEntry{Kind: ComponentInstanceFromDefinition, Instance: instanceBase + uint32(j)})
-			}
-
-		case 6: // Alias section
-			aliases, newOffset, err := decodeAliasSection(sectionBuf, offset, sectionSize)
-			if err != nil {
-				return nil, fmt.Errorf("alias section: %w", err)
-			}
-			offset = newOffset
-			aliasBase := uint32(len(c.Aliases))
-			c.Aliases = append(c.Aliases, aliases...)
-			for j, al := range aliases {
-				// Type-sort aliases (sort 0x03) occupy the next index in the
-				// component's full type index space, interleaved with
-				// type-section deftypes and imported types -- see typespace.go.
-				if al.Sort == 0x03 {
-					c.TypeSpace = append(c.TypeSpace, TypeSpaceEntry{Kind: TypeSpaceAlias, Alias: aliasBase + uint32(j)})
-				}
-				// A core-level func alias (sort 0x00 core, core:sort 0x00
-				// func) occupies the next index in the component's core func
-				// index space, interleaved with canon-produced core funcs --
-				// see corefuncspace.go.
-				if al.Sort == 0x00 && al.CoreSort == 0x00 {
-					c.CoreFuncSpace = append(c.CoreFuncSpace, CoreFuncSpaceEntry{Kind: CoreFuncFromAlias, Alias: aliasBase + uint32(j)})
-				}
-				// A component-level func alias (sort 0x01) occupies the next
-				// index in the component func index space -- see
-				// componentfuncspace.go.
-				if al.Sort == 0x01 {
-					c.ComponentFuncSpace = append(c.ComponentFuncSpace, ComponentFuncSpaceEntry{Kind: ComponentFuncFromAlias, Alias: aliasBase + uint32(j)})
-				}
-				// A component-level instance alias (sort 0x05) occupies the
-				// next index in the component instance index space -- see
-				// componentinstancespace.go.
-				if al.Sort == 0x05 {
-					c.ComponentInstanceSpace = append(c.ComponentInstanceSpace, ComponentInstanceSpaceEntry{Kind: ComponentInstanceFromAlias, Alias: aliasBase + uint32(j)})
-				}
-			}
-
-		case 7: // Type section
-			types, newOffset, err := decodeTypeSection(sectionBuf, offset, sectionSize)
-			if err != nil {
-				return nil, fmt.Errorf("type section: %w", err)
-			}
-			offset = newOffset
-			base := uint32(len(c.Types))
-			for j := range types {
-				types[j].Index = base + uint32(j)
-				// Every type-section deftype occupies the next index in the
-				// full type index space -- see typespace.go.
-				c.TypeSpace = append(c.TypeSpace, TypeSpaceEntry{Kind: TypeSpaceDef, Def: base + uint32(j)})
-			}
-			c.Types = append(c.Types, types...)
-
-		case 8: // Canonical section
-			canons, newOffset, err := decodeCanonSection(sectionBuf, offset, sectionSize)
-			if err != nil {
-				return nil, fmt.Errorf("canon section: %w", err)
-			}
-			offset = newOffset
-			canonBase := uint32(len(c.Canons))
-			c.Canons = append(c.Canons, canons...)
-			// Every canon EXCEPT lift produces a new core func (lower, the
-			// three resource canons, and every async builtin: task.*,
-			// subtask.*, context.get/set, stream.*, future.*, error-context.*,
-			// waitable*, backpressure.*), occupying the next index in the
-			// component's core func index space, interleaved with core-level
-			// func aliases -- see corefuncspace.go. Only lift produces a new
-			// COMPONENT func instead (componentfuncspace.go).
-			for j, cn := range canons {
-				if cn.Kind == CanonKindLift {
-					c.ComponentFuncSpace = append(c.ComponentFuncSpace, ComponentFuncSpaceEntry{Kind: ComponentFuncFromCanonLift, Canon: canonBase + uint32(j)})
-				} else {
-					c.CoreFuncSpace = append(c.CoreFuncSpace, CoreFuncSpaceEntry{Kind: CoreFuncFromCanon, Canon: canonBase + uint32(j)})
-				}
-			}
-
-		case 9: // Start section
-			if c.Start != nil {
-				return nil, fmt.Errorf("start section: duplicate start section")
-			}
-			start, newOffset, err := decodeStartSection(sectionBuf, offset, sectionSize)
-			if err != nil {
-				return nil, fmt.Errorf("start section: %w", err)
-			}
-			offset = newOffset
-			c.Start = start
-
-		case 10: // Import section
-			imports, newOffset, err := decodeImportSection(sectionBuf, offset, sectionSize)
-			if err != nil {
-				return nil, fmt.Errorf("import section: %w", err)
-			}
-			offset = newOffset
-			importBase := uint32(len(c.Imports))
-			c.Imports = append(c.Imports, imports...)
-			// An import whose externdesc names a type (0x03) occupies the
-			// next index in the component's full type index space -- see
-			// typespace.go. Its structural definition is not decoded (see
-			// ResolveType), but its position in the space must still be
-			// accounted for so later deftypes/aliases get the right index.
-			for j, im := range imports {
-				if im.ExternType == 0x03 {
-					c.TypeSpace = append(c.TypeSpace, TypeSpaceEntry{Kind: TypeSpaceImport, Import: importBase + uint32(j)})
-				}
-				// A func import (sort func 0x01) occupies the next index in the
-				// component func index space -- see componentfuncspace.go.
-				if im.ExternType == 0x01 {
-					c.ComponentFuncSpace = append(c.ComponentFuncSpace, ComponentFuncSpaceEntry{Kind: ComponentFuncFromImport, Import: importBase + uint32(j)})
-				}
-				// An instance import (sort instance 0x05) occupies the next
-				// index in the component instance index space -- see
-				// componentinstancespace.go.
-				if im.ExternType == 0x05 {
-					c.ComponentInstanceSpace = append(c.ComponentInstanceSpace, ComponentInstanceSpaceEntry{Kind: ComponentInstanceFromImport, Import: importBase + uint32(j)})
-				}
-			}
-
-		case 11: // Export section
-			exports, newOffset, err := decodeExportSection(sectionBuf, offset, sectionSize)
-			if err != nil {
-				return nil, fmt.Errorf("export section: %w", err)
-			}
-			offset = newOffset
-			exportBase := uint32(len(c.Exports))
-			c.Exports = append(c.Exports, exports...)
-			// Exporting a func (sort func 0x01) creates a new component func
-			// index aliasing the exported func -- see componentfuncspace.go.
-			for j, ex := range exports {
-				switch ex.ExternType {
-				case 0x01: // func export: introduces a component func index
-					c.ComponentFuncSpace = append(c.ComponentFuncSpace, ComponentFuncSpaceEntry{Kind: ComponentFuncFromExport, Export: exportBase + uint32(j)})
-				case 0x03: // type export: introduces a type index aliasing the
-					// exported type ("export introduces an alias").
-					c.TypeSpace = append(c.TypeSpace, TypeSpaceEntry{Kind: TypeSpaceExport, Export: exportBase + uint32(j)})
-				case 0x05: // instance export: introduces an instance index
-					// aliasing the exported instance, shifting every LATER
-					// instance definition -- see componentinstancespace.go.
-					c.ComponentInstanceSpace = append(c.ComponentInstanceSpace, ComponentInstanceSpaceEntry{Kind: ComponentInstanceFromExport, Export: exportBase + uint32(j)})
-				}
-			}
-
-		case 12: // Value section is a post-0.2 gated feature.
-			return nil, fmt.Errorf("section %s: %w", sectionIDName(sectionID), ErrUnsupportedSection)
-
-		default:
-			return nil, fmt.Errorf("section id %#x: %w", sectionID, ErrInvalidSectionID)
+			c.hasNestedStart = c.hasNestedStart || nested.HasStart()
+			c.componentSpace = append(c.componentSpace, componentSpaceEntry{kind: componentFromDefinition, index: uint32(len(c.NestedComponents) - 1)})
+			state.componentCount++
+			offset = end
+			continue
 		}
-
-		// Verify we consumed exactly the right number of bytes.
-		bytesRead := offset - sectionStart
-		if int(sectionSize) != bytesRead {
-			return nil, fmt.Errorf("section %s: expected %d bytes but read %d", sectionIDName(sectionID), sectionSize, bytesRead)
+		// A decoder can only read the bytes inside its own section.
+		offset, err = state.decodeSection(buf[:end], id, size, start)
+		if err != nil {
+			return nil, err
 		}
 	}
 
+	for index, used := range state.usedValues {
+		if !used {
+			return nil, fmt.Errorf("component value %d was not consumed", index)
+		}
+	}
+	if err := validateComponentInstantiationTypes(c); err != nil {
+		return nil, err
+	}
+	if err := validateAnnotatedBindings(c); err != nil {
+		return nil, err
+	}
 	c.Decoded = true
 	c.Bytes = buf
+	for index, canon := range c.Canons {
+		if err := validateCanonicalABI(c, canon); err != nil {
+			return nil, fmt.Errorf("canonical section: canonical[%d]: %w", index, err)
+		}
+	}
+	if err := validateAliasExports(c); err != nil {
+		return nil, err
+	}
+	if err := validateCoreModuleArguments(c); err != nil {
+		return nil, err
+	}
+	if err := validateCoreInstanceArguments(c); err != nil {
+		return nil, err
+	}
+	if err := validateCoreTags(c); err != nil {
+		return nil, err
+	}
+	if err := validateExternalVisibility(c); err != nil {
+		return nil, err
+	}
+	// Core declarations are only needed for the decode-time checks above.
+	// Execution reads the original module bytes by offset.
+	for i := range c.CoreModules {
+		c.CoreModules[i].decoded = nil
+	}
 	return c, nil
+}
+
+type componentDecodeState struct {
+	component                *Component
+	importNames, exportNames externNameSet
+	borrowFreeTypes          map[uint32]struct{}
+	usedValues               []bool
+	aliasedValues            map[string]struct{}
+	depth                    uint32
+	componentCount           uint32
+	coreInstanceCount        uint32
+	coreTableCount           uint32
+	coreMemoryCount          uint32
+	coreGlobalCount          uint32
+	coreTagCount             uint32
+	outer                    *componentOuterScope
+}
+
+type componentOuterScope struct {
+	component                       *Component
+	typeCount, coreTypeCount        uint32
+	coreModuleCount, componentCount uint32
+	parent                          *componentOuterScope
+}
+
+func (s *componentDecodeState) snapshot() *componentOuterScope {
+	return &componentOuterScope{
+		component: s.component, typeCount: uint32(len(s.component.TypeSpace)),
+		coreTypeCount:   uint32(len(s.component.coreTypeSpace)),
+		coreModuleCount: uint32(len(s.component.CoreModuleSpace)),
+		componentCount:  s.componentCount, parent: s.outer,
+	}
+}
+
+func (s *componentDecodeState) currentTypeScope() *componentTypeScope {
+	scope := &componentTypeScope{
+		types:  visibleTypeDescriptorsLimit(s.component, uint32(len(s.component.TypeSpace))),
+		parent: outerComponentTypeScope(s.outer), componentBoundary: s.outer != nil,
+	}
+	for index := range scope.types {
+		typeIndex := uint32(index)
+		if s.component.typeIndexExternallyVisible(typeIndex, true, 0) {
+			scope.markVisible(typeIndex, true)
+		} else if s.component.typeIndexExternallyVisible(typeIndex, false, 0) {
+			scope.markVisible(typeIndex, false)
+		}
+	}
+	return scope
+}
+
+func outerComponentTypeScope(scope *componentOuterScope) *componentTypeScope {
+	if scope == nil {
+		return nil
+	}
+	return &componentTypeScope{
+		types:  visibleTypeDescriptorsLimit(scope.component, scope.typeCount),
+		parent: outerComponentTypeScope(scope.parent), componentBoundary: scope.parent != nil,
+	}
+}
+
+// Keep section decoding's temporaries off the stack while decoding children.
+//
+//go:noinline
+func (state *componentDecodeState) decodeSection(sectionBuf []byte, sectionID byte, sectionSize uint32, sectionStart int) (int, error) {
+	c := state.component
+	offset := sectionStart
+	switch sectionID {
+	case 0: // Custom
+		// The payload is opaque after its required UTF-8 name.
+		if _, _, err := readLabel(sectionBuf, offset); err != nil {
+			return 0, fmt.Errorf("custom section name: %w", err)
+		}
+		c.RawSections = append(c.RawSections, RawSection{ID: sectionID, Size: sectionSize})
+		offset = sectionStart + int(sectionSize)
+
+	case 1: // Core Module section
+		newOffset, module, err := decodeCoreModuleSection(sectionBuf, offset, sectionStart, sectionSize)
+		if err != nil {
+			return 0, fmt.Errorf("core module section: %w", err)
+		}
+		offset = newOffset
+		// Record the module's byte range
+		c.CoreModules = append(c.CoreModules, CoreModule{
+			Offset:  sectionStart,
+			Size:    int(sectionSize),
+			decoded: module,
+		})
+		c.CoreModuleSpace = append(c.CoreModuleSpace, CoreModuleSpaceEntry{Kind: CoreModuleFromDefinition, Index: uint32(len(c.CoreModules) - 1)})
+
+	case 2: // Core Instance section
+		coreInstances, newOffset, err := decodeCoreInstanceSection(sectionBuf, offset, sectionSize)
+		if err != nil {
+			return 0, fmt.Errorf("core instance section: %w", err)
+		}
+		offset = newOffset
+		for j, instance := range coreInstances {
+			if err := state.validateCoreInstance(instance); err != nil {
+				return 0, fmt.Errorf("core instance section: instance[%d]: %w", j, err)
+			}
+			c.CoreInstances = append(c.CoreInstances, instance)
+			c.coreInstanceSpace = append(c.coreInstanceSpace, coreInstanceSpaceEntry{kind: coreInstanceFromDefinition, index: uint32(len(c.CoreInstances) - 1)})
+			state.coreInstanceCount++
+		}
+
+	case 3: // Core Type section
+		coreTypes, newOffset, err := decodeCoreTypeSection(sectionBuf, offset, sectionSize, uint32(len(c.coreTypeSpace)))
+		if err != nil {
+			return 0, fmt.Errorf("core type section: %w", err)
+		}
+		offset = newOffset
+		c.CoreTypes = append(c.CoreTypes, coreTypes...)
+		for _, coreType := range coreTypes {
+			base := len(c.coreTypeSpace)
+			c.coreTypeSpace = append(c.coreTypeSpace, coreType.Kinds...)
+			for range coreType.Kinds {
+				c.coreModuleTypeSpace = append(c.coreModuleTypeSpace, nil)
+			}
+			if coreType.Module != nil {
+				c.coreModuleTypeSpace[base] = coreType.Module
+			}
+		}
+
+	case 5: // Instance section
+		instances, newOffset, err := decodeInstanceSection(sectionBuf, offset, sectionSize)
+		if err != nil {
+			return 0, fmt.Errorf("instance section: %w", err)
+		}
+		offset = newOffset
+		instanceBase := uint32(len(c.Instances))
+		// Every instance definition occupies the next index in the
+		// component's instance index space, interleaved with instance
+		// imports, instance aliases and (critically) instance exports --
+		// see componentinstancespace.go.
+		for j := range instances {
+			if err := state.validateComponentInstance(instances[j]); err != nil {
+				return 0, fmt.Errorf("instance section: instance[%d]: %w", j, err)
+			}
+			if err := state.consumeInstanceValues(instances[j]); err != nil {
+				return 0, fmt.Errorf("instance section: instance[%d]: %w", j, err)
+			}
+			instances[j].CoreInstanceCount = len(c.CoreInstances)
+			c.Instances = append(c.Instances, instances[j])
+			c.ComponentInstanceSpace = append(c.ComponentInstanceSpace, ComponentInstanceSpaceEntry{Kind: ComponentInstanceFromDefinition, Instance: instanceBase + uint32(j)})
+		}
+
+	case 6: // Alias section
+		aliases, newOffset, err := decodeAliasSection(sectionBuf, offset, sectionSize)
+		if err != nil {
+			return 0, fmt.Errorf("alias section: %w", err)
+		}
+		offset = newOffset
+		aliasBase := uint32(len(c.Aliases))
+		c.Aliases = append(c.Aliases, aliases...)
+		for j, al := range aliases {
+			var typeDepth uint8
+			if al.TargetKind == 0x02 && al.OuterCount > state.depth {
+				return 0, fmt.Errorf("alias section: alias[%d]: invalid outer alias count %d", j, al.OuterCount)
+			}
+			if al.TargetKind == 0x02 && al.OuterCount > 0 {
+				scope := state.outer
+				for hop := uint32(1); hop < al.OuterCount && scope != nil; hop++ {
+					scope = scope.parent
+				}
+				if scope == nil {
+					return 0, fmt.Errorf("alias section: alias[%d]: invalid outer alias count %d", j, al.OuterCount)
+				}
+				limit := scope.aliasIndexLimit(al)
+				if uint64(al.OuterIndex) >= uint64(limit) {
+					return 0, fmt.Errorf("alias section: alias[%d]: outer index %d out of bounds", j, al.OuterIndex)
+				}
+				if al.Sort == 0x03 {
+					if componentTypeReferencesResource(scope.component, al.OuterIndex, scope.typeCount) {
+						return 0, fmt.Errorf("alias section: alias[%d]: outer type transitively refers to resources", j)
+					}
+					typeDepth = scope.component.TypeSpace[al.OuterIndex].depth
+				}
+			}
+			if al.TargetKind == 0x02 && al.OuterCount == 0 {
+				var count int
+				switch {
+				case al.Sort == 0x03:
+					count = len(c.TypeSpace)
+				case al.Sort == 0x00 && al.CoreSort == 0x10:
+					count = len(c.coreTypeSpace)
+				case al.Sort == 0x00 && al.CoreSort == 0x11:
+					count = len(c.CoreModuleSpace)
+				case al.Sort == 0x04:
+					count = int(state.componentCount)
+				default:
+					count = -1
+				}
+				if count >= 0 && uint64(al.OuterIndex) >= uint64(count) {
+					return 0, fmt.Errorf("alias section: alias[%d]: outer index %d out of bounds", j, al.OuterIndex)
+				}
+				if al.Sort == 0x03 {
+					typeDepth = c.TypeSpace[al.OuterIndex].depth
+				}
+			}
+			if al.Sort == 0x00 && al.CoreSort == 0x11 {
+				c.CoreModuleSpace = append(c.CoreModuleSpace, CoreModuleSpaceEntry{Kind: CoreModuleFromAlias, Index: aliasBase + uint32(j)})
+			}
+			if al.Sort == 0x00 && al.CoreSort == 0x10 {
+				c.coreTypeSpace = append(c.coreTypeSpace, 0)
+				c.coreModuleTypeSpace = append(c.coreModuleTypeSpace, nil)
+			}
+			// Type-sort aliases (sort 0x03) occupy the next index in the
+			// component's full type index space, interleaved with
+			// type-section deftypes and imported types -- see typespace.go.
+			if al.Sort == 0x03 {
+				c.TypeSpace = append(c.TypeSpace, TypeSpaceEntry{Kind: TypeSpaceAlias, Alias: aliasBase + uint32(j), depth: typeDepth})
+			}
+			// A core-level func alias (sort 0x00 core, core:sort 0x00
+			// func) occupies the next index in the component's core func
+			// index space, interleaved with canon-produced core funcs --
+			// see corefuncspace.go.
+			if al.Sort == 0x00 && al.CoreSort == 0x00 {
+				c.CoreFuncSpace = append(c.CoreFuncSpace, CoreFuncSpaceEntry{Kind: CoreFuncFromAlias, Alias: aliasBase + uint32(j)})
+			}
+			// A component-level func alias (sort 0x01) occupies the next
+			// index in the component func index space -- see
+			// componentfuncspace.go.
+			if al.Sort == 0x01 {
+				c.ComponentFuncSpace = append(c.ComponentFuncSpace, ComponentFuncSpaceEntry{Kind: ComponentFuncFromAlias, Alias: aliasBase + uint32(j)})
+			}
+			// A component-level instance alias (sort 0x05) occupies the
+			// next index in the component instance index space -- see
+			// componentinstancespace.go.
+			if al.Sort == 0x05 {
+				c.ComponentInstanceSpace = append(c.ComponentInstanceSpace, ComponentInstanceSpaceEntry{Kind: ComponentInstanceFromAlias, Alias: aliasBase + uint32(j)})
+			}
+			if al.Sort == 0x02 {
+				if err := state.recordValueAlias(al); err != nil {
+					return 0, fmt.Errorf("alias section: alias[%d]: %w", j, err)
+				}
+			}
+			if al.Sort == 0x04 {
+				c.componentSpace = append(c.componentSpace, componentSpaceEntry{kind: componentFromAlias, index: aliasBase + uint32(j)})
+				state.componentCount++
+			}
+			if al.Sort == 0x00 {
+				if al.CoreSort == 0x12 {
+					c.coreInstanceSpace = append(c.coreInstanceSpace, coreInstanceSpaceEntry{kind: coreInstanceFromAlias, index: aliasBase + uint32(j)})
+				}
+				state.addCoreSort(al.CoreSort)
+			}
+		}
+
+	case 7: // Type section
+		types, newOffset, err := decodeTypeSection(sectionBuf, offset, sectionSize, c.coreTypeSpace, c.coreModuleTypeSpace, state.currentTypeScope())
+		if err != nil {
+			return 0, fmt.Errorf("type section: %w", err)
+		}
+		offset = newOffset
+		base := uint32(len(c.Types))
+		for j := range types {
+			types[j].Index = base + uint32(j)
+		}
+		c.Types = append(c.Types, types...)
+		for j, typ := range types {
+			typeDepth, err := validateValueTypeRefs(c, typ.Descriptor)
+			if err != nil {
+				return 0, fmt.Errorf("type section: type[%d]: %w", j, err)
+			}
+			if err := validateResourceType(c, typ.Descriptor, &state.borrowFreeTypes); err != nil {
+				return 0, fmt.Errorf("type section: type[%d]: %w", j, err)
+			}
+			// Every type-section deftype occupies the next index in the
+			// full type index space -- see typespace.go.
+			c.TypeSpace = append(c.TypeSpace, TypeSpaceEntry{Kind: TypeSpaceDef, Def: base + uint32(j), depth: typeDepth})
+		}
+
+	case 8: // Canonical section
+		canons, newOffset, err := decodeCanonSection(sectionBuf, offset, sectionSize)
+		if err != nil {
+			return 0, fmt.Errorf("canon section: %w", err)
+		}
+		offset = newOffset
+		canonBase := uint32(len(c.Canons))
+		c.Canons = append(c.Canons, canons...)
+		// Every canon EXCEPT lift produces a new core func (lower, the
+		// three resource canons, and every async builtin: task.*,
+		// subtask.*, context.get/set, stream.*, future.*, error-context.*,
+		// waitable*, backpressure.*), occupying the next index in the
+		// component's core func index space, interleaved with core-level
+		// func aliases -- see corefuncspace.go. Only lift produces a new
+		// COMPONENT func instead (componentfuncspace.go).
+		for j, cn := range canons {
+			if err := validateCanonicalOptions(cn); err != nil {
+				return 0, fmt.Errorf("canon section: canon[%d]: %w", j, err)
+			}
+			if err := validateCanonIndex(c, cn); err != nil {
+				return 0, fmt.Errorf("canon section: canon[%d]: %w", j, err)
+			}
+			if err := validateCanonicalABI(c, cn); err != nil {
+				return 0, fmt.Errorf("canon section: canon[%d]: %w", j, err)
+			}
+			if err := c.ValidateAsyncCanon(cn, nil); err != nil {
+				return 0, fmt.Errorf("canon section: canon[%d]: %w", j, err)
+			}
+			if cn.Kind == CanonKindLift {
+				c.ComponentFuncSpace = append(c.ComponentFuncSpace, ComponentFuncSpaceEntry{Kind: ComponentFuncFromCanonLift, Canon: canonBase + uint32(j)})
+			} else {
+				c.CoreFuncSpace = append(c.CoreFuncSpace, CoreFuncSpaceEntry{Kind: CoreFuncFromCanon, Canon: canonBase + uint32(j)})
+			}
+		}
+
+	case 9: // Start section
+		if c.Start != nil {
+			return 0, fmt.Errorf("start section: duplicate start section")
+		}
+		start, newOffset, err := decodeStartSection(sectionBuf, offset, sectionSize)
+		if err != nil {
+			return 0, fmt.Errorf("start section: %w", err)
+		}
+		if uint64(start.FuncIdx) >= uint64(len(c.ComponentFuncSpace)) {
+			return 0, fmt.Errorf("start section: function index %d is not defined before the start", start.FuncIdx)
+		}
+		if err := state.recordStartValues(start); err != nil {
+			return 0, fmt.Errorf("start section: %w", err)
+		}
+		offset = newOffset
+		start.CoreInstanceCount = len(c.CoreInstances)
+		start.InstanceCount = len(c.Instances)
+		c.Start = start
+
+	case 10: // Import section
+		imports, newOffset, err := decodeImportSection(sectionBuf, offset, sectionSize)
+		if err != nil {
+			return 0, fmt.Errorf("import section: %w", err)
+		}
+		offset = newOffset
+		importBase := uint32(len(c.Imports))
+		c.Imports = append(c.Imports, imports...)
+		// An import whose externdesc names a type (0x03) occupies the
+		// next index in the component's full type index space -- see
+		// typespace.go. Its structural definition is not decoded (see
+		// ResolveType), but its position in the space must still be
+		// accounted for so later deftypes/aliases get the right index.
+		for j, im := range imports {
+			if err := state.importNames.add("import", im.Name); err != nil {
+				return 0, err
+			}
+			if err := validateImportIndex(c, im); err != nil {
+				return 0, fmt.Errorf("import %q: %w", im.Name, err)
+			}
+			if im.ExternType == 0x02 {
+				if _, err := validateValueTypeRefs(c, ListDesc{Element: *im.ValueType}); err != nil {
+					return 0, fmt.Errorf("import %q: %w", im.Name, err)
+				}
+				c.Imports[importBase+uint32(j)].ValueIndex = state.addValue(*im.ValueType, false)
+			}
+			if im.ExternType == 0x03 {
+				entry := TypeSpaceEntry{Kind: TypeSpaceImport, Import: importBase + uint32(j)}
+				if im.TypeEqBound {
+					entry.depth = c.TypeSpace[im.TypeEqIndex].depth
+				}
+				c.TypeSpace = append(c.TypeSpace, entry)
+			}
+			if im.ExternType == 0x00 {
+				c.CoreModuleSpace = append(c.CoreModuleSpace, CoreModuleSpaceEntry{Kind: CoreModuleFromImport, Index: importBase + uint32(j)})
+				if int(im.ExternIndex) >= len(c.coreTypeSpace) {
+					return 0, fmt.Errorf("import %q: core type index %d out of bounds", im.Name, im.ExternIndex)
+				}
+				if kind := c.coreTypeSpace[im.ExternIndex]; kind != 0 && kind != CoreTypeModule {
+					return 0, fmt.Errorf("import %q: core type index %d is not a module type", im.Name, im.ExternIndex)
+				}
+			}
+			// A func import (sort func 0x01) occupies the next index in the
+			// component func index space -- see componentfuncspace.go.
+			if im.ExternType == 0x01 {
+				c.ComponentFuncSpace = append(c.ComponentFuncSpace, ComponentFuncSpaceEntry{Kind: ComponentFuncFromImport, Import: importBase + uint32(j)})
+			}
+			// An instance import (sort instance 0x05) occupies the next
+			// index in the component instance index space -- see
+			// componentinstancespace.go.
+			if im.ExternType == 0x05 {
+				c.ComponentInstanceSpace = append(c.ComponentInstanceSpace, ComponentInstanceSpaceEntry{Kind: ComponentInstanceFromImport, Import: importBase + uint32(j)})
+			}
+			if im.ExternType == 0x04 {
+				c.componentSpace = append(c.componentSpace, componentSpaceEntry{kind: componentFromImport, index: importBase + uint32(j)})
+				state.componentCount++
+			}
+		}
+
+	case 11: // Export section
+		exports, newOffset, err := decodeExportSection(sectionBuf, offset, sectionSize)
+		if err != nil {
+			return 0, fmt.Errorf("export section: %w", err)
+		}
+		offset = newOffset
+		exportBase := uint32(len(c.Exports))
+		c.Exports = append(c.Exports, exports...)
+		// Exporting a func (sort func 0x01) creates a new component func
+		// index aliasing the exported func -- see componentfuncspace.go.
+		for j, ex := range exports {
+			if err := state.exportNames.add("export", ex.Name); err != nil {
+				return 0, err
+			}
+			if err := validateExportIndex(c, ex); err != nil {
+				return 0, fmt.Errorf("export %q: %w", ex.Name, err)
+			}
+			switch ex.ExternType {
+			case 0x00:
+				if ex.CoreSort == 0x11 {
+					c.CoreModuleSpace = append(c.CoreModuleSpace, CoreModuleSpaceEntry{Kind: CoreModuleFromExport, Index: exportBase + uint32(j)})
+				}
+				if ex.CoreSort == 0x12 {
+					c.coreInstanceSpace = append(c.coreInstanceSpace, coreInstanceSpaceEntry{kind: coreInstanceFromExport, index: exportBase + uint32(j)})
+					state.coreInstanceCount++
+				}
+			case 0x01: // func export: introduces a component func index
+				c.ComponentFuncSpace = append(c.ComponentFuncSpace, ComponentFuncSpaceEntry{Kind: ComponentFuncFromExport, Export: exportBase + uint32(j)})
+			case 0x02:
+				if err := state.useValue(ex.ExternIndex); err != nil {
+					return 0, fmt.Errorf("export %q: %w", ex.Name, err)
+				}
+				state.addValue(c.ValueSpace[ex.ExternIndex], true)
+			case 0x03: // type export: introduces a type index aliasing the
+				// exported type ("export introduces an alias").
+				c.TypeSpace = append(c.TypeSpace, TypeSpaceEntry{Kind: TypeSpaceExport, Export: exportBase + uint32(j), depth: c.TypeSpace[ex.ExternIndex].depth})
+			case 0x05: // instance export: introduces an instance index
+				// aliasing the exported instance, shifting every LATER
+				// instance definition -- see componentinstancespace.go.
+				c.ComponentInstanceSpace = append(c.ComponentInstanceSpace, ComponentInstanceSpaceEntry{Kind: ComponentInstanceFromExport, Export: exportBase + uint32(j)})
+			case 0x04: // component export: introduces a component index alias
+				c.componentSpace = append(c.componentSpace, componentSpaceEntry{kind: componentFromExport, index: exportBase + uint32(j)})
+				state.componentCount++
+			}
+		}
+
+	case 12: // Value section is a post-0.2 gated feature.
+		return 0, fmt.Errorf("section %s: %w", sectionIDName(sectionID), ErrUnsupportedSection)
+
+	default:
+		return 0, fmt.Errorf("section id %#x: %w", sectionID, ErrInvalidSectionID)
+	}
+
+	if bytesRead := offset - sectionStart; int(sectionSize) != bytesRead {
+		return 0, fmt.Errorf("section %s: expected %d bytes but read %d", sectionIDName(sectionID), sectionSize, bytesRead)
+	}
+	return offset, nil
+}
+
+func (s *componentOuterScope) aliasIndexLimit(alias AliasDef) uint32 {
+	switch {
+	case alias.Sort == 0x03:
+		return s.typeCount
+	case alias.Sort == 0x00 && alias.CoreSort == 0x10:
+		return s.coreTypeCount
+	case alias.Sort == 0x00 && alias.CoreSort == 0x11:
+		return s.coreModuleCount
+	case alias.Sort == 0x04:
+		return s.componentCount
+	default:
+		return 0
+	}
+}
+
+func decodeCoreTypeSection(buf []byte, offset int, sectionSize, indexBase uint32) ([]CoreType, int, error) {
+	sectionStart := offset
+	count, next, err := readBoundedVecCount(buf, offset, 1)
+	if err != nil {
+		return nil, offset, fmt.Errorf("read count: %w", err)
+	}
+	offset = next
+	types := make([]CoreType, count)
+	nextIndex := indexBase
+	for i := range count {
+		start := offset
+		if start >= len(buf) {
+			return nil, start, ErrTruncatedBinary
+		}
+		var kinds []CoreTypeKind
+		var module *CoreModuleType
+		offset, kinds, module, err = readComponentCoretypeDef(buf, start)
+		if err != nil {
+			return nil, offset, fmt.Errorf("core type[%d]: %w", i, err)
+		}
+		if len(kinds) == 0 {
+			return nil, offset, fmt.Errorf("core type[%d]: empty recursive type", i)
+		}
+		types[i] = CoreType{Index: nextIndex, Kind: kinds[0], Kinds: kinds, Module: module, Offset: start, Size: offset - start}
+		nextIndex += uint32(len(kinds))
+	}
+	if bytesRead := offset - sectionStart; bytesRead > int(sectionSize) {
+		return nil, offset, fmt.Errorf("read %d bytes but section is only %d", bytesRead, sectionSize)
+	}
+	return types, offset, nil
 }
 
 // decodeTypeSection decodes the type section (section id 7): vec(deftype).
 // Each entry is walked structurally so following sections stay byte-aligned;
 // the type's kind is recorded for the dump.
-func decodeTypeSection(buf []byte, offset int, sectionSize uint32) ([]Type, int, error) {
+func decodeTypeSection(buf []byte, offset int, sectionSize uint32, outerCoreTypes []CoreTypeKind, outerCoreModules []*CoreModuleType, typeScope *componentTypeScope) ([]Type, int, error) {
 	sectionStart := offset
 
 	count, next, err := readBoundedVecCount(buf, offset, 1)
@@ -404,18 +793,45 @@ func decodeTypeSection(buf []byte, offset int, sectionSize uint32) ([]Type, int,
 	for i := range count {
 		// Single walk: the descriptor is the source of truth, and its Kind()
 		// method derives the human-readable kind string.
-		desc, newOffset, err := readDeftypeDesc(buf, offset)
+		desc, newOffset, err := readDeftypeDescTypeScope(buf, offset, outerCoreTypes, outerCoreModules, typeScope)
 		if err != nil {
 			return nil, newOffset, fmt.Errorf("type[%d]: %w", i, err)
 		}
 		offset = newOffset
 		types[i] = Type{Index: i, Kind: desc.Kind(), Descriptor: desc}
+		typeScope.appendType(desc, ^uint32(0))
 	}
 
 	if bytesRead := offset - sectionStart; bytesRead > int(sectionSize) {
 		return nil, offset, fmt.Errorf("type section: read %d bytes but section is only %d", bytesRead, sectionSize)
 	}
 	return types, offset, nil
+}
+
+func visibleTypeDescriptors(c *Component) []TypeDesc {
+	return visibleTypeDescriptorsLimit(c, uint32(len(c.TypeSpace)))
+}
+
+func visibleTypeDescriptorsLimit(c *Component, limit uint32) []TypeDesc {
+	if uint64(limit) > uint64(len(c.TypeSpace)) {
+		limit = uint32(len(c.TypeSpace))
+	}
+	visible := make([]TypeDesc, limit)
+	for index := range visible {
+		desc, err := c.ResolveType(uint32(index))
+		if err == nil {
+			visible[index] = desc
+			continue
+		}
+		entry := c.TypeSpace[index]
+		if entry.Kind == TypeSpaceImport && uint64(entry.Import) < uint64(len(c.Imports)) {
+			im := c.Imports[entry.Import]
+			if !im.TypeEqBound {
+				visible[index] = ResourceDesc{Rep: TypeRef{Primitive: "s32"}}
+			}
+		}
+	}
+	return visible
 }
 
 // decodeImportSection decodes the import section (section id 10): vec(import),
@@ -431,21 +847,36 @@ func decodeImportSection(buf []byte, offset int, sectionSize uint32) ([]Import, 
 
 	imports := make([]Import, count)
 	for i := range count {
-		name, off, err := readExternName(buf, offset)
+		name, attributes, off, err := readNameAttributes(buf, offset)
 		if err != nil {
 			return nil, off, fmt.Errorf("import[%d] name: %w", i, err)
+		}
+		if off < len(buf) && buf[off] == 0x02 {
+			ref, next, err := readValTypeRef(buf, off+1)
+			if err != nil {
+				return nil, next, fmt.Errorf("import[%d] value type: %w", i, err)
+			}
+			if err := validateNameAttributes(name, attributes, 0x02); err != nil {
+				return nil, next, fmt.Errorf("import %q: %w", name, err)
+			}
+			imports[i] = Import{Name: name, NameAttributes: attributes, ExternType: 0x02, ValueType: &ref}
+			offset = next
+			continue
 		}
 		sort, eqIdx, hasEq, off2, err := readExterndesc(buf, off)
 		if err != nil {
 			return nil, off2, fmt.Errorf("import[%d] externdesc: %w", i, err)
 		}
 		offset = off2
-		imports[i] = Import{Name: name, ExternType: sort}
+		if err := validateNameAttributes(name, attributes, sort); err != nil {
+			return nil, off2, fmt.Errorf("import %q: %w", name, err)
+		}
+		imports[i] = Import{Name: name, NameAttributes: attributes, ExternType: sort}
 		switch {
 		case sort == 0x03 && hasEq: // type import with an `eq N` bound
 			imports[i].TypeEqIndex = eqIdx
 			imports[i].TypeEqBound = true
-		case sort == 0x01 && hasEq: // func import: eqIdx is the func's own type index
+		case hasEq: // a function, component, or instance type index
 			imports[i].ExternIndex = eqIdx
 		}
 	}
@@ -471,11 +902,11 @@ func decodeExportSection(buf []byte, offset int, sectionSize uint32) ([]Export, 
 
 	exports := make([]Export, count)
 	for i := range count {
-		name, off, err := readExternName(buf, offset)
+		name, attributes, off, err := readNameAttributes(buf, offset)
 		if err != nil {
 			return nil, off, fmt.Errorf("export[%d] name: %w", i, err)
 		}
-		sort, idx, off2, err := readSortidx(buf, off)
+		sort, coreSort, idx, off2, err := readSortidxFull(buf, off)
 		if err != nil {
 			return nil, off2, fmt.Errorf("export[%d] sortidx: %w", i, err)
 		}
@@ -485,18 +916,37 @@ func decodeExportSection(buf []byte, offset int, sectionSize uint32) ([]Export, 
 		}
 		hasType := buf[off2]
 		off2++
+		var ascribed bool
+		var ascribedSort byte
+		var ascribedIndex uint32
+		var ascribedBound bool
+		var ascribedValueType *TypeRef
 		switch hasType {
 		case 0x00:
 			// no ascribed type
 		case 0x01:
-			if _, _, _, off2, err = readExterndesc(buf, off2); err != nil {
+			ascribed = true
+			if off2 < len(buf) && buf[off2] == 0x02 {
+				ascribedSort = 0x02
+				ref, next, valueErr := readValTypeRef(buf, off2+1)
+				if valueErr != nil {
+					return nil, next, fmt.Errorf("export[%d] ascribed value type: %w", i, valueErr)
+				}
+				ascribedValueType, off2 = &ref, next
+			} else if ascribedSort, ascribedIndex, ascribedBound, off2, err = readExterndesc(buf, off2); err != nil {
 				return nil, off2, fmt.Errorf("export[%d] ascribed type: %w", i, err)
 			}
 		default:
 			return nil, off2, fmt.Errorf("export[%d]: invalid type-ascription tag %#x", i, hasType)
 		}
 		offset = off2
-		exports[i] = Export{Name: name, ExternType: sort, ExternIndex: idx}
+		if err := validateNameAttributes(name, attributes, sort); err != nil {
+			return nil, off2, fmt.Errorf("export %q: %w", name, err)
+		}
+		exports[i] = Export{
+			Name: name, NameAttributes: attributes, ExternType: sort, CoreSort: coreSort, ExternIndex: idx,
+			Ascribed: ascribed, AscribedExternType: ascribedSort, AscribedTypeIndex: ascribedIndex, AscribedTypeBound: ascribedBound, AscribedValueType: ascribedValueType,
+		}
 	}
 
 	if bytesRead := offset - sectionStart; bytesRead > int(sectionSize) {
@@ -508,32 +958,61 @@ func decodeExportSection(buf []byte, offset int, sectionSize uint32) ([]Export, 
 // readSortidx consumes a sortidx: a sort byte (core sort 0x00 carries an extra
 // core-sort byte) followed by a u32 index.
 func readSortidx(buf []byte, off int) (sort byte, idx uint32, _ int, err error) {
+	sort, _, idx, next, err := readSortidxFull(buf, off)
+	return sort, idx, next, err
+}
+
+func readSortidxFull(buf []byte, off int) (sort, coreSort byte, idx uint32, _ int, err error) {
 	if off >= len(buf) {
-		return 0, 0, off, ErrTruncatedBinary
+		return 0, 0, 0, off, ErrTruncatedBinary
 	}
 	sort = buf[off]
 	off++
+	if sort > 0x05 {
+		return sort, 0, 0, off, fmt.Errorf("invalid component sort %#x", sort)
+	}
 	if sort == 0x00 { // core sort: one more discriminator byte
 		if off >= len(buf) {
-			return sort, 0, off, ErrTruncatedBinary
+			return sort, 0, 0, off, ErrTruncatedBinary
 		}
+		coreSort = buf[off]
 		off++
+		switch coreSort {
+		case 0x00, 0x01, 0x02, 0x03, 0x04, 0x10, 0x11, 0x12:
+		default:
+			return sort, coreSort, 0, off, fmt.Errorf("invalid core sort %#x", coreSort)
+		}
 	}
 	idx, n, err := leb128.LoadUint32(buf[off:])
 	if err != nil {
-		return sort, 0, off, err
+		return sort, coreSort, 0, off, err
 	}
-	return sort, idx, off + int(n), nil
+	return sort, coreSort, idx, off + int(n), nil
 }
 
-// decodeCoreModuleSection decodes the core module section (section 1).
-// It just validates that the embedded core module is present; the actual
-// wasm module is not parsed here (wazy's core decoder handles it).
-func decodeCoreModuleSection(buf []byte, offset int, sectionStart int, sectionSize uint32) (int, error) {
-	// Section 1 contains a single embedded core wasm module.
-	// We store it by its byte range but don't decode it here.
-	// Just advance the offset by sectionSize.
-	return offset + int(sectionSize), nil
+// decodeCoreModuleSection decodes and validates an embedded core module.
+func decodeCoreModuleSection(buf []byte, offset int, sectionStart int, sectionSize uint32) (int, *corewasm.Module, error) {
+	end := offset + int(sectionSize)
+	if offset != sectionStart || end < offset || end > len(buf) {
+		return offset, nil, ErrTruncatedBinary
+	}
+	// Validate the embedded module without copying raw custom payloads.
+	// Host feature policy remains an instantiation concern.
+	features := corewasm.ValidationFeatures{MultiMemory: true}
+	module, err := corewasm.DecodeModuleForLinkValidation(buf[offset:end], features)
+	if err != nil {
+		return offset, nil, err
+	}
+	type importName struct{ module, name string }
+	imports := make(map[importName]struct{}, len(module.Imports))
+	for _, im := range module.Imports {
+		key := importName{module: im.Module, name: im.Name}
+		if _, duplicate := imports[key]; duplicate {
+			return offset, nil, fmt.Errorf("duplicate core import name %q", im.Module+":"+im.Name)
+		}
+		imports[key] = struct{}{}
+	}
+	return end, module, nil
 }
 
 // decodeCoreInstanceSection decodes the core instance section (section 2).
@@ -575,12 +1054,16 @@ func decodeCoreInstanceSection(buf []byte, offset int, sectionSize uint32) ([]Co
 			offset = next
 
 			args := make([]CoreInstantiateArg, argCount)
+			argNames := exactNames(argCount)
 			for j := range argCount {
 				// A core instantiate-arg name is a plain core:name (label),
 				// not an externname; see the core inline-export note above.
 				name, off, err := readLabel(buf, offset)
 				if err != nil {
 					return nil, off, fmt.Errorf("instance[%d] arg[%d] name: %w", i, j, err)
+				}
+				if !argNames.add(name) {
+					return nil, off, fmt.Errorf("core instance[%d]: duplicate argument name %q", i, name)
 				}
 				offset = off
 
@@ -608,6 +1091,7 @@ func decodeCoreInstanceSection(buf []byte, offset int, sectionSize uint32) ([]Co
 			offset = next
 
 			exports := make([]CoreInlineExport, exportCount)
+			exportNames := exactNames(exportCount)
 			for j := range exportCount {
 				// A core inline-export name is a plain core:name (label), not
 				// an import/export externname (which carries a 0x00/0x01 kind
@@ -616,6 +1100,9 @@ func decodeCoreInstanceSection(buf []byte, offset int, sectionSize uint32) ([]Co
 				name, off, err := readLabel(buf, offset)
 				if err != nil {
 					return nil, off, fmt.Errorf("instance[%d] export[%d] name: %w", i, j, err)
+				}
+				if !exportNames.add(name) {
+					return nil, off, fmt.Errorf("core instance[%d]: duplicate export name %q", i, name)
 				}
 				offset = off
 
@@ -692,6 +1179,7 @@ func decodeInstanceSection(buf []byte, offset int, sectionSize uint32) ([]Instan
 			offset = next
 
 			args := make([]InstantiateArg, argCount)
+			argNames := exactNames(argCount)
 			for j := range argCount {
 				// A component instantiate-arg name is `instantiatearg ::= n:<name>
 				// si:<sortidx>` where `name ::= n:<core:name>` -- i.e. a plain
@@ -703,15 +1191,18 @@ func decodeInstanceSection(buf []byte, offset int, sectionSize uint32) ([]Instan
 				if err != nil {
 					return nil, off, fmt.Errorf("instance[%d] arg[%d] name: %w", i, j, err)
 				}
+				if !argNames.add(name) {
+					return nil, off, fmt.Errorf("instance[%d]: duplicate argument name %q", i, name)
+				}
 				offset = off
 
-				sort, idx, off, err := readSortidx(buf, offset)
+				sort, coreSort, idx, off, err := readSortidxFull(buf, offset)
 				if err != nil {
 					return nil, off, fmt.Errorf("instance[%d] arg[%d] sortidx: %w", i, j, err)
 				}
 				offset = off
 
-				args[j] = InstantiateArg{Name: name, Sort: sort, SortIdx: idx}
+				args[j] = InstantiateArg{Name: name, Sort: sort, CoreSort: coreSort, SortIdx: idx}
 			}
 			instance.Args = args
 
@@ -723,20 +1214,27 @@ func decodeInstanceSection(buf []byte, offset int, sectionSize uint32) ([]Instan
 			offset = next
 
 			exports := make([]InlineExport, exportCount)
+			var names externNameSet
 			for j := range exportCount {
-				name, off, err := readExternName(buf, offset)
+				name, attrs, off, err := readNameAttributes(buf, offset)
 				if err != nil {
 					return nil, off, fmt.Errorf("instance[%d] export[%d] name: %w", i, j, err)
 				}
 				offset = off
 
-				sort, idx, off, err := readSortidx(buf, offset)
+				sort, coreSort, idx, off, err := readSortidxFull(buf, offset)
 				if err != nil {
 					return nil, off, fmt.Errorf("instance[%d] export[%d] sortidx: %w", i, j, err)
 				}
+				if err := validateNameAttributes(name, attrs, sort); err != nil {
+					return nil, off, fmt.Errorf("instance[%d] export[%d]: %w", i, j, err)
+				}
+				if err := names.add("export", name); err != nil {
+					return nil, off, err
+				}
 				offset = off
 
-				exports[j] = InlineExport{Name: name, Sort: sort, SortIdx: idx}
+				exports[j] = InlineExport{Name: name, Sort: sort, CoreSort: coreSort, SortIdx: idx}
 			}
 			instance.Exports = exports
 
@@ -813,6 +1311,9 @@ func decodeAliasSection(buf []byte, offset int, sectionSize uint32) ([]AliasDef,
 			alias.Name = name
 
 		case 0x02: // outer
+			if sort != 0x03 && sort != 0x04 && !(sort == 0x00 && (coreSort == 0x10 || coreSort == 0x11)) {
+				return nil, offset, fmt.Errorf("alias[%d]: sort %#x/%#x is not valid for an outer alias", i, sort, coreSort)
+			}
 			outerCount, n, err := leb128.LoadUint32(buf[offset:])
 			if err != nil {
 				return nil, offset, fmt.Errorf("alias[%d] outer count: %w", i, err)
@@ -972,7 +1473,8 @@ func decodeCanonSection(buf []byte, offset int, sectionSize uint32) ([]Canon, in
 
 		case CanonKindStreamNew, CanonKindFutureNew,
 			CanonKindStreamDropReadable, CanonKindStreamDropWritable,
-			CanonKindFutureDropReadable, CanonKindFutureDropWritable: // ty:typeidx
+			CanonKindFutureDropReadable, CanonKindFutureDropWritable,
+			CanonKindStreamForward, CanonKindFutureForward: // ty:typeidx
 			typeIdx, n, err := leb128.LoadUint32(buf[offset:])
 			if err != nil {
 				return nil, offset, fmt.Errorf("canon[%d] type index: %w", i, err)
@@ -1040,7 +1542,7 @@ func decodeCanonSection(buf []byte, offset int, sectionSize uint32) ([]Canon, in
 		// component that merely DECLARES one, or traps before ever calling
 		// it, doesn't fail loud at decode time for no reason). ---
 
-		case CanonKindThreadIndex: // thread.index: no payload
+		case CanonKindThreadIndex, CanonKindThreadResumeLater: // no payload
 
 		case CanonKindThreadNewIndirect: // thread.new-indirect: ft:typeidx tbl:core:tableidx
 			ft, n, err := leb128.LoadUint32(buf[offset:])
@@ -1057,13 +1559,56 @@ func decodeCanonSection(buf []byte, offset int, sectionSize uint32) ([]Canon, in
 			offset += int(n2)
 			canon.TableIdx = tbl
 
-		case CanonKindThreadYield, CanonKindThreadSuspend, CanonKindThreadYieldThenResume: // cancel?:bool
+		case CanonKindThreadYield, CanonKindThreadSuspend, CanonKindThreadSuspendThenResume, CanonKindThreadYieldThenResume,
+			CanonKindThreadSuspendThenPromote, CanonKindThreadYieldThenPromote: // reserved/cancel byte
 			cancel, off, err := decodeBool(buf, offset)
 			if err != nil {
 				return nil, off, fmt.Errorf("canon[%d] cancel?: %w", i, err)
 			}
 			offset = off
 			canon.Cancellable = cancel
+
+		case CanonKindThreadSpawnRef: // shared?:bool ft:typeidx
+			shared, off, err := decodeBool(buf, offset)
+			if err != nil {
+				return nil, off, fmt.Errorf("canon[%d] shared?: %w", i, err)
+			}
+			offset = off
+			canon.Shared = shared
+			ft, n, err := leb128.LoadUint32(buf[offset:])
+			if err != nil {
+				return nil, offset, fmt.Errorf("canon[%d] thread.spawn-ref functype index: %w", i, err)
+			}
+			offset += int(n)
+			canon.TypeIdx = ft
+
+		case CanonKindThreadSpawnIndirect: // shared?:bool ft:typeidx tbl:core:tableidx
+			shared, off, err := decodeBool(buf, offset)
+			if err != nil {
+				return nil, off, fmt.Errorf("canon[%d] shared?: %w", i, err)
+			}
+			offset = off
+			canon.Shared = shared
+			ft, n, err := leb128.LoadUint32(buf[offset:])
+			if err != nil {
+				return nil, offset, fmt.Errorf("canon[%d] thread.spawn-indirect functype index: %w", i, err)
+			}
+			offset += int(n)
+			canon.TypeIdx = ft
+			table, n, err := leb128.LoadUint32(buf[offset:])
+			if err != nil {
+				return nil, offset, fmt.Errorf("canon[%d] thread.spawn-indirect table index: %w", i, err)
+			}
+			offset += int(n)
+			canon.TableIdx = table
+
+		case CanonKindThreadAvailableParallelism: // shared?:bool
+			shared, off, err := decodeBool(buf, offset)
+			if err != nil {
+				return nil, off, fmt.Errorf("canon[%d] shared?: %w", i, err)
+			}
+			offset = off
+			canon.Shared = shared
 
 		default:
 			return nil, offset, fmt.Errorf("canon[%d]: async canon kind %#x not yet supported", i, kind)
@@ -1119,14 +1664,14 @@ func decodeCanonOpts(buf []byte, offset int) ([]CanonOpt, int, error) {
 		switch optKind {
 		case 0x00, 0x01, 0x02: // string encodings: no data
 			// utf8, utf16, latin1+utf16
-		case 0x03, 0x04, 0x05, 0x07: // memory, realloc, post-return, callback: carry an index
+		case 0x03, 0x04, 0x05, 0x07, 0x08: // memory, realloc, post-return, callback, core-type: carry an index
 			idx, n, err := leb128.LoadUint32(buf[offset:])
 			if err != nil {
 				return nil, offset, fmt.Errorf("canonopt[%d] index: %w", i, err)
 			}
 			offset += int(n)
 			opt.Idx = idx
-		case 0x06: // async: no data
+		case 0x06, 0x09: // async, gc: no data
 		default:
 			return nil, offset, fmt.Errorf("canonopt[%d]: unsupported (M1) kind %#x", i, optKind)
 		}

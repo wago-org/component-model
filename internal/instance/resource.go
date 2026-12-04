@@ -2,6 +2,7 @@ package instance
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -113,14 +114,12 @@ func (*resourceEntry) entryKind() entryKind { return entryResource }
 //     the rep names.
 type handleTable struct {
 	mu      sync.Mutex
-	entries map[uint32]tableEntry
-	next    uint32
+	entries []tableEntry // handle h is stored at h-1; nil slots are listed in free
+	limit   uint32
 
-	// free holds handle indices returned by Drop/TakeOwn, reused before next is
-	// bumped -- mirroring the reference Table's free list (definitions.py's
-	// Table.free). A guest may rely on this: e.g. the first resource.new after a
-	// drop reclaims the just-freed index, so index numbering is deterministic
-	// and dense per instance rather than monotonically growing.
+	// free holds handle indices returned by Drop/TakeOwn, reused before entries
+	// grows. The most recently freed index is reused first, as in the
+	// reference Table's free list (definitions.py's Table.free).
 	free []uint32
 
 	// dtors maps a resource type tag to the destructor run when a handle of that
@@ -252,36 +251,70 @@ func resourceDtor(resolve func() api.Function) func(context.Context, uint32) err
 // newHandleTable returns an empty handleTable, ready to allocate handles
 // starting at 1.
 func newHandleTable() *handleTable {
-	return &handleTable{entries: make(map[uint32]tableEntry), next: 1}
+	return &handleTable{limit: maxHandleTableEntries}
 }
 
-// add allocates a new resourceEntry via addEntry. It is a thin, kind-specific
-// wrapper: every entry kind the table can hold shares the same allocation
-// (free-list) policy, implemented once in addEntry.
-func (t *handleTable) add(typeIdx, rep uint32, own bool) uint32 {
-	return t.addEntry(&resourceEntry{typeIdx: typeIdx, rep: rep, own: own})
-}
+// Canonical ABI async results reserve four bits for their subtask state.
+const maxHandleTableEntries = 1<<28 - 1
 
-// addEntry allocates a handle index -- reusing a freed index first (reference
-// Table.free), else bumping next -- and stores e under it. This is the one
-// place index allocation happens, so later entry kinds reuse it instead of
-// duplicating the free-list logic add used to inline.
-func (t *handleTable) addEntry(e tableEntry) uint32 {
+var (
+	errHandleTableClosed = errors.New("component: handle table is closed")
+	errHandleTableFull   = errors.New("component: handle table capacity exceeded")
+)
+
+// SetLimit sets the maximum number of live handles in this instance.
+// Existing handles remain valid. Zero prevents new allocations.
+func (t *handleTable) SetLimit(max uint32) error {
+	if max > maxHandleTableEntries {
+		return fmt.Errorf("component: handle table limit %d exceeds %d", max, maxHandleTableEntries)
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
-		return 0
+		return errHandleTableClosed
 	}
-	var h uint32
-	if n := len(t.free); n > 0 { // reuse a freed index (reference Table.free)
-		h = t.free[n-1]
+	t.limit = max
+	return nil
+}
+
+func (t *handleTable) add(typeIdx, rep uint32, own bool) (uint32, error) {
+	return t.addEntry(&resourceEntry{typeIdx: typeIdx, rep: rep, own: own})
+}
+
+func (t *handleTable) addEntry(e tableEntry) (uint32, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return 0, errHandleTableClosed
+	}
+	if uint32(len(t.entries)-len(t.free)) >= t.limit {
+		return 0, errHandleTableFull
+	}
+	return t.addEntryLocked(e), nil
+}
+
+func (t *handleTable) addEntryPair(first, second tableEntry) (uint32, uint32, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return 0, 0, errHandleTableClosed
+	}
+	if uint32(len(t.entries)-len(t.free))+2 > t.limit {
+		return 0, 0, errHandleTableFull
+	}
+	return t.addEntryLocked(first), t.addEntryLocked(second), nil
+}
+
+// addEntryLocked consumes checked capacity, reusing a free index first.
+func (t *handleTable) addEntryLocked(e tableEntry) uint32 {
+	if n := len(t.free); n > 0 {
+		h := t.free[n-1]
 		t.free = t.free[:n-1]
-	} else {
-		h = t.next
-		t.next++
+		t.entries[h-1] = e
+		return h
 	}
-	t.entries[h] = e
-	return h
+	t.entries = append(t.entries, e)
+	return uint32(len(t.entries))
 }
 
 // close drains the table atomically and invokes every live owned host
@@ -296,7 +329,7 @@ func (t *handleTable) close(ctx context.Context) error {
 	}
 	t.closed = true
 	entries := t.entries
-	t.entries = make(map[uint32]tableEntry)
+	t.entries = nil
 	t.free = nil
 	t.mu.Unlock()
 
@@ -319,8 +352,12 @@ func (t *handleTable) close(ctx context.Context) error {
 // false if h is not currently allocated. Like lookup, callers must hold
 // t.mu.
 func (t *handleTable) entryAt(h uint32) (tableEntry, bool) {
-	e, ok := t.entries[h]
-	return e, ok
+	index := h - 1
+	if index >= uint32(len(t.entries)) {
+		return nil, false
+	}
+	e := t.entries[index]
+	return e, e != nil
 }
 
 // getEntry returns the entry at h without removing it (reference Table.get),
@@ -328,8 +365,7 @@ func (t *handleTable) entryAt(h uint32) (tableEntry, bool) {
 func (t *handleTable) getEntry(h uint32) (tableEntry, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	e, ok := t.entries[h]
-	return e, ok
+	return t.entryAt(h)
 }
 
 // removeEntry removes and returns the entry at h (reference Table.remove),
@@ -340,26 +376,49 @@ func (t *handleTable) getEntry(h uint32) (tableEntry, bool) {
 func (t *handleTable) removeEntry(h uint32) (tableEntry, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	e, ok := t.entries[h]
+	e, ok := t.entryAt(h)
 	if !ok {
 		return nil, false
 	}
-	delete(t.entries, h)
-	t.free = append(t.free, h)
+	t.removeEntryLocked(h)
 	return e, true
+}
+
+// removeEntryLocked frees a known live slot while retaining its index.
+func (t *handleTable) removeEntryLocked(h uint32) {
+	t.entries[h-1] = nil
+	t.free = append(t.free, h)
 }
 
 // NewOwn allocates a new owning handle for rep under resource type typeIdx.
 // Mirrors canon_resource_new (and lower_own, when a host result is lowered
-// back into an own<T>).
-func (t *handleTable) NewOwn(typeIdx, rep uint32) uint32 { return t.add(typeIdx, rep, true) }
+// back into an own<T>). It returns zero if allocation fails.
+func (t *handleTable) NewOwn(typeIdx, rep uint32) uint32 {
+	h, _ := t.TryNewOwn(typeIdx, rep)
+	return h
+}
+
+// TryNewOwn allocates an owning handle, returning an error if the table is
+// full or closed. A failed allocation leaves ownership of rep with the caller.
+func (t *handleTable) TryNewOwn(typeIdx, rep uint32) (uint32, error) {
+	return t.add(typeIdx, rep, true)
+}
 
 // NewBorrow allocates a new non-owning handle for rep under resource type
 // typeIdx. See the handleTable doc comment: unlike the full Canonical ABI,
 // this handle is not tied to a call/borrow scope. It can be read via Rep but
 // -- deliberately, see Drop -- can never be dropped through this table; the
-// host that minted it is responsible for its lifetime.
-func (t *handleTable) NewBorrow(typeIdx, rep uint32) uint32 { return t.add(typeIdx, rep, false) }
+// host that minted it is responsible for its lifetime. It returns zero if
+// allocation fails.
+func (t *handleTable) NewBorrow(typeIdx, rep uint32) uint32 {
+	h, _ := t.TryNewBorrow(typeIdx, rep)
+	return h
+}
+
+// TryNewBorrow is NewBorrow with an explicit allocation error.
+func (t *handleTable) TryNewBorrow(typeIdx, rep uint32) (uint32, error) {
+	return t.add(typeIdx, rep, false)
+}
 
 // NewBorrowScoped mints a borrow handle in THIS (the callee's) table, scoped
 // to scope -- mirrors lower_borrow's minting arm (definitions.py ~1813-1815).
@@ -369,12 +428,33 @@ func (t *handleTable) NewBorrow(typeIdx, rep uint32) uint32 { return t.add(typeI
 // borrow is still outstanding when the callee tries to resolve. scope must be
 // non-nil -- a nil scope would be indistinguishable from a host-minted
 // unscoped borrow (see NewBorrow), silently defeating the exit trap.
-func (t *handleTable) NewBorrowScoped(typeIdx, rep uint32, scope *task) uint32 {
+func (t *handleTable) NewBorrowScoped(typeIdx, rep uint32, scope *task) (uint32, error) {
 	if scope == nil {
 		panic("BUG: NewBorrowScoped called with a nil scope")
 	}
-	scope.numBorrows++
-	return t.addEntry(&resourceEntry{typeIdx: typeIdx, rep: rep, own: false, borrowScope: scope})
+	h, err := t.addEntry(&resourceEntry{typeIdx: typeIdx, rep: rep, own: false, borrowScope: scope})
+	if err == nil {
+		scope.numBorrows++
+	}
+	return h, err
+}
+
+// discardUnenteredBorrows rolls back lowering before the callee has received
+// its arguments. Because the callee never entered, it cannot have lent any
+// of these borrows to a subtask.
+func (t *handleTable) discardUnenteredBorrows(scope *task) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for index, raw := range t.entries {
+		entry, ok := raw.(*resourceEntry)
+		if ok && entry.borrowScope == scope {
+			t.removeEntryLocked(uint32(index) + 1)
+			scope.numBorrows--
+			if scope.numBorrows == 0 {
+				break
+			}
+		}
+	}
 }
 
 // lookup resolves handle h, requiring it to exist, name a resourceEntry (as
@@ -427,19 +507,33 @@ func (t *handleTable) Rep(typeIdx, h uint32) (uint32, error) {
 func (t *handleTable) TakeOwn(typeIdx, h uint32) (uint32, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	e, err := t.lookup(typeIdx, h)
+	e, err := t.lookupTransferableOwn(typeIdx, h)
 	if err != nil {
 		return 0, err
 	}
+	t.removeEntryLocked(h)
+	return e.rep, nil
+}
+
+func (t *handleTable) checkOwnTransfer(typeIdx, h uint32) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, err := t.lookupTransferableOwn(typeIdx, h)
+	return err
+}
+
+func (t *handleTable) lookupTransferableOwn(typeIdx, h uint32) (*resourceEntry, error) {
+	e, err := t.lookup(typeIdx, h)
+	if err != nil {
+		return nil, err
+	}
 	if !e.own {
-		return 0, fmt.Errorf("handle %d is a borrow, not an own handle", h)
+		return nil, fmt.Errorf("handle %d is a borrow, not an own handle", h)
 	}
 	if e.lendCount != 0 {
-		return 0, fmt.Errorf("handle %d has %d outstanding borrow(s)", h, e.lendCount)
+		return nil, fmt.Errorf("handle %d has %d outstanding borrow(s)", h, e.lendCount)
 	}
-	delete(t.entries, h)
-	t.free = append(t.free, h)
-	return e.rep, nil
+	return e, nil
 }
 
 // Drop removes handle h (mirrors canon_resource_drop). It fails loud if the
@@ -450,48 +544,38 @@ func (t *handleTable) TakeOwn(typeIdx, h uint32) (uint32, error) {
 // dropped out from under its lender.
 //
 // A borrow handle (Phase 3) is then dropped by releasing its call scope's
-// loan (borrowScope.numBorrows--) rather than running a destructor -- see
-// resourceCanonHostFuncGraph's drop case, which must ask IsOwn before doing
-// any dtor lookup so a borrow drop never runs the owning resource's dtor. A
+// loan (borrowScope.numBorrows--) rather than running a destructor. A
 // host-minted, unscoped borrow (NewBorrow, borrowScope == nil) still cannot
 // be dropped through this table -- see the handleTable doc comment.
 func (t *handleTable) Drop(typeIdx, h uint32) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	e, err := t.lookup(typeIdx, h)
-	if err != nil {
-		return err
-	}
-	if e.lendCount != 0 {
-		return fmt.Errorf("handle %d has %d outstanding borrow(s), cannot drop", h, e.lendCount)
-	}
-	if !e.own {
-		if e.borrowScope == nil {
-			return fmt.Errorf("handle %d is a borrow with no owning call scope; host-minted borrows cannot be dropped by the guest", h)
-		}
-		e.borrowScope.numBorrows--
-		delete(t.entries, h)
-		t.free = append(t.free, h)
-		return nil
-	}
-	delete(t.entries, h)
-	t.free = append(t.free, h)
-	return nil
+	_, _, err := t.dropCanonical(typeIdx, h)
+	return err
 }
 
-// IsOwn reports whether handle h (of resource type typeIdx) is an owning
-// handle, without consuming or otherwise mutating it. Used by
-// resourceCanonHostFuncGraph's drop case to decide own/borrow dispatch
-// BEFORE any destructor lookup -- see Drop's doc: a borrow drop must never
-// run the resource's dtor.
-func (t *handleTable) IsOwn(typeIdx, h uint32) (bool, error) {
+// dropCanonical removes the handle and snapshots its destructor and
+// representation together. The caller runs the destructor outside the lock,
+// where it may re-enter the component and use the handle table again.
+func (t *handleTable) dropCanonical(typeIdx, h uint32) (uint32, func(context.Context, uint32) error, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	e, err := t.lookup(typeIdx, h)
 	if err != nil {
-		return false, err
+		return 0, nil, err
 	}
-	return e.own, nil
+	if e.lendCount != 0 {
+		return 0, nil, fmt.Errorf("handle %d has %d outstanding borrow(s), cannot drop", h, e.lendCount)
+	}
+	var dtor func(context.Context, uint32) error
+	if !e.own {
+		if e.borrowScope == nil {
+			return 0, nil, fmt.Errorf("handle %d is a borrow with no owning call scope; host-minted borrows cannot be dropped by the guest", h)
+		}
+		e.borrowScope.numBorrows--
+	} else {
+		dtor = t.dtors[typeIdx]
+	}
+	t.removeEntryLocked(h)
+	return e.rep, dtor, nil
 }
 
 // DropOwned removes an owning handle by handle alone (the resource type is not
@@ -516,8 +600,7 @@ func (t *handleTable) DropOwned(h uint32) (rep uint32, err error) {
 	if e.lendCount != 0 {
 		return 0, fmt.Errorf("handle %d has %d outstanding borrow(s), cannot drop", h, e.lendCount)
 	}
-	delete(t.entries, h)
-	t.free = append(t.free, h)
+	t.removeEntryLocked(h)
 	return e.rep, nil
 }
 
@@ -561,8 +644,7 @@ func (t *handleTable) dropOwnedWithDtor(ctx context.Context, h uint32) (typeIdx,
 	if current, ok := t.entryAt(h); !ok || current != raw {
 		return typeIdx, rep, guestDtor, fmt.Errorf("handle %d changed while its destructor was running", h)
 	}
-	delete(t.entries, h)
-	t.free = append(t.free, h)
+	t.removeEntryLocked(h)
 	return typeIdx, rep, guestDtor, nil
 }
 

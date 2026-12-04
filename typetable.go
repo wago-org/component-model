@@ -63,6 +63,32 @@ func (t *TypeTable) List(elem TypeRef) TypeRef {
 	return t.Add(binary.ListDesc{Element: elem})
 }
 
+// FixedList interns a fixed-length-list<elem, length>.
+func (t *TypeTable) FixedList(elem TypeRef, length uint32) TypeRef {
+	return t.Add(binary.FixedLengthListDesc{Element: elem, Length: length})
+}
+
+// Map interns map<key, value>.
+func (t *TypeTable) Map(key, value TypeRef) TypeRef {
+	return t.Add(binary.MapDesc{Key: key, Value: value})
+}
+
+// Stream interns stream<elem>. The zero TypeRef creates a bare stream.
+func (t *TypeTable) Stream(elem TypeRef) TypeRef {
+	if elem == (TypeRef{}) {
+		return t.Add(binary.StreamDesc{})
+	}
+	return t.Add(binary.StreamDesc{Element: &elem})
+}
+
+// Future interns future<elem>. The zero TypeRef creates a bare future.
+func (t *TypeTable) Future(elem TypeRef) TypeRef {
+	if elem == (TypeRef{}) {
+		return t.Add(binary.FutureDesc{})
+	}
+	return t.Add(binary.FutureDesc{Element: &elem})
+}
+
 // Option interns option<elem>.
 func (t *TypeTable) Option(elem TypeRef) TypeRef {
 	return t.Add(binary.OptionDesc{Element: elem})
@@ -169,6 +195,13 @@ func (t *TypeTable) Func(params []TypeRef, result TypeRef) FuncDesc {
 		r := result
 		fd.Results.Unnamed = &r
 	}
+	return fd
+}
+
+// AsyncFunc assembles an async signature with the same types as Func.
+func (t *TypeTable) AsyncFunc(params []TypeRef, result TypeRef) FuncDesc {
+	fd := t.Func(params, result)
+	fd.Async = true
 	return fd
 }
 

@@ -3,6 +3,7 @@ package instance
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -20,12 +21,30 @@ type HostFunc func(ctx context.Context, args []abi.Value) ([]abi.Value, error)
 // Option configures Instantiate.
 type Option func(*config)
 
+type componentValue struct {
+	definition *binary.Component
+	outer      *componentScope
+}
+
+// A component value closes over the configuration of its lexical parent.
+type componentScope struct {
+	comp *binary.Component
+	cfg  *config
+}
+
 // config holds the caller-provided host import implementations, keyed by
 // interface name + function name.
 type config struct {
-	imports map[importKey]*hostImport
-	// registrationErr records the first collision between caller-provided
-	// imports after version compatibility normalization.
+	imports              map[importKey]*hostImport
+	coreModules          map[importKey][]byte
+	componentImports     map[string]componentValue
+	valueImports         map[string]abi.Value
+	outerScope           *componentScope
+	interfaceOptions     []interfaceOptionFactory
+	orderedInstantiation bool
+	strictHostImports    bool
+	byteListArguments    bool
+	// registrationErr records the first invalid or duplicate host registration.
 	registrationErr error
 
 	// resourceHooks are invoked with the Instance's *handleTable as soon as
@@ -47,7 +66,8 @@ type config struct {
 	// embedded-core-module instantiation (instantiateCoreModule,
 	// compilecache.go) instead of always recompiling. Nil (the default)
 	// preserves the exact prior always-recompile behavior.
-	compileCache *CompileCache
+	compileCache      *CompileCache
+	compileCacheFixed bool
 
 	// hostState carries opaque values a host implementation registered with
 	// WithHostState or WithHostStateFactory, handed to the Instance at
@@ -58,7 +78,7 @@ type config struct {
 	hostState map[any]any
 
 	// resCanon and importedResDtors are set only when this instantiation is a
-	// nested sub-component of a composition (see instantiateNestedInstances).
+	// nested sub-component of a composition (see linkNestedGraph).
 	// Every sub-instance has its OWN handle table (per the spec -- resource
 	// tables are per-instance, so two instances of one component number handles
 	// independently); a resource CROSSING a delegating import is transferred by
@@ -74,7 +94,7 @@ type config struct {
 
 	// resourceOrigin is copied onto the resulting Instance's own field of the
 	// same name (see its doc on Instance) -- populated by
-	// instantiateNestedInstances as it wires each instantiate-arg, tracing a
+	// linkNestedGraph as it wires each instantiate-arg, tracing a
 	// resource this component receives back to the sibling that ultimately
 	// defines it. nil for a flat instantiation, same as resCanon/
 	// importedResDtors.
@@ -89,7 +109,7 @@ type config struct {
 
 	// sharedSched, when set, is the *sched every Instance of one composition
 	// TREE shares (Phase 3 forced change #1 -- see Instance.sched's doc).
-	// instantiateNestedInstances sets it on every subCfg it builds, to the
+	// nestedGraphConfig sets it on every subCfg it builds, to the
 	// root instantiation's own in.sched, so a sibling's guestTask can be
 	// parked and later resumed by ANY instance in the tree's scheduler
 	// drive. nil for a flat (non-composed) instantiation, which then becomes
@@ -103,9 +123,9 @@ type config struct {
 	// directly into the outer component's own core-instance graph (built by
 	// instantiateGraph's CoreInstances loop), references a LATER-declared
 	// nested component instantiate's export (only instantiated afterward, by
-	// instantiateNestedInstances). computeCanonHostFunc appends here instead
+	// linkNestedGraph). computeCanonHostFunc appends here instead
 	// of failing outright; instantiateGraph resolves every entry (filling in
-	// its tgt.sub/tgt.be) immediately after instantiateNestedInstances
+	// its tgt.sub/tgt.be) immediately after linkNestedGraph
 	// returns, then clears this slice -- see resolveStaticExportFuncDesc and
 	// delegatingHostImportDeferred (composition.go). Always nil outside that
 	// one shape.
@@ -131,16 +151,51 @@ type importKey struct {
 
 // mkImportKey normalizes an interface's package version to the Component
 // Model compatibility identity: major for stable packages, 0.minor for
-// pre-1.0 packages, and the full 0.0.patch version. Malformed and qualified
-// versions remain exact so they cannot collide accidentally.
+// pre-1.0 packages, and the full 0.0.patch version. Each interface in a
+// nested path follows the same rule. Malformed versions remain exact.
 func mkImportKey(iface, name string) importKey {
+	return importKey{iface: compatibleImportPath(iface), name: name}
+}
+
+func compatibleImportPath(path string) string {
+	if !strings.ContainsRune(path, '#') {
+		return compatibleImportSegment(path)
+	}
+	var normalized strings.Builder
+	changed := false
+	for rest := path; ; {
+		segment, tail, more := strings.Cut(rest, "#")
+		compatible := compatibleImportSegment(segment)
+		if !changed && compatible != segment {
+			changed = true
+			normalized.Grow(len(path))
+			normalized.WriteString(path[:len(path)-len(rest)])
+		}
+		if changed {
+			normalized.WriteString(compatible)
+			if more {
+				normalized.WriteByte('#')
+			}
+		}
+		if !more {
+			break
+		}
+		rest = tail
+	}
+	if changed {
+		return normalized.String()
+	}
+	return path
+}
+
+func compatibleImportSegment(iface string) string {
 	if i := strings.LastIndexByte(iface, '@'); i >= 0 {
-		base, version := iface[:i], iface[i+1:]
-		if normalized, ok := compatibleInterfaceVersion(version); ok {
-			iface = base + "@" + normalized
+		version := iface[i+1:]
+		if normalized, ok := compatibleInterfaceVersion(version); ok && normalized != version {
+			return iface[:i+1] + normalized
 		}
 	}
-	return importKey{iface: iface, name: name}
+	return iface
 }
 
 func compatibleInterfaceVersion(version string) (string, bool) {
@@ -211,18 +266,17 @@ func validSemverIdentifiers(s string, prerelease bool) bool {
 // supplied by the caller because the binary decoder does not retain the func
 // signatures declared inside an imported instance type (see the package doc).
 //
-// fn and asyncFn are mutually exclusive: WithImport sets fn (nil asyncFn);
-// WithAsyncImport (async_host_import.go) sets asyncFn (nil fn). Which one is
-// set must agree with whether the CONSUMING canon lower carries the async
-// option -- graph.go's computeCanonHostFunc checks this at bind time and
-// fails loud on a mismatch, since calling a sync HostFunc through the async
-// calling convention (or vice versa) would silently misinterpret the core
-// stack.
+// The Canonical ABI options on the guest's lower select fn or asyncFn.
+// Register both when a WIT async function can be called in either mode.
 type hostImport struct {
-	fn      HostFunc
-	asyncFn AsyncHostFunc
-	params  []binary.TypeDesc
-	results []binary.TypeDesc
+	fn                HostFunc
+	instanceFn        InstanceHostFunc
+	asyncFn           AsyncHostFunc
+	declared          bool
+	typed             *typedHostSignature
+	byteListArguments bool
+	params            []binary.TypeDesc
+	results           []binary.TypeDesc
 
 	// customFD/customResolve, when customFD is non-nil, replace params/results
 	// entirely: buildHostWrapper uses this FuncDesc and resolver directly
@@ -269,7 +323,7 @@ type hostImport struct {
 // ultimately calls into (Phase 3, docs/component-model-async-phase3-design.md
 // §3.1). provToImp is the same PROVIDER-resource-def -> IMPORTER-type-index
 // mapping delegatingHostImport's sync arm uses, needed here too since
-// mapArgsToProvider (async_host_import.go) performs the identical own/borrow
+// mapArgsToProvider performs the identical own/borrow
 // crossing repToProviderHandle/providerHandleToRep do for the sync path.
 type guestAsyncTarget struct {
 	sub        *Instance
@@ -279,11 +333,65 @@ type guestAsyncTarget struct {
 }
 
 func newConfig(opts []Option) *config {
-	c := &config{imports: make(map[importKey]*hostImport), resourceTags: make(map[importKey]uint32)}
+	c := &config{}
 	for _, o := range opts {
 		o(c)
 	}
 	return c
+}
+
+// withCoreModule supplies a core WebAssembly module exported by an imported
+// component instance. The module is structurally checked against the type
+// declared by the component before any core module is compiled or started.
+func withCoreModule(iface, name string, wasm []byte) Option {
+	module := append([]byte(nil), wasm...)
+	return func(c *config) {
+		key := mkImportKey(iface, name)
+		if _, exists := c.coreModules[key]; exists {
+			if c.registrationErr == nil {
+				c.registrationErr = fmt.Errorf("component/instance: duplicate host core module registration for %q %q (compatibility key %q)", iface, name, key.iface)
+			}
+			return
+		}
+		if c.coreModules == nil {
+			c.coreModules = make(map[importKey][]byte)
+		}
+		c.coreModules[key] = module
+	}
+}
+
+func validateHostCoreModules(comp *binary.Component, cfg *config) error {
+	for _, imported := range comp.Imports {
+		if imported.ExternType != 0x05 {
+			continue
+		}
+		typ, err := comp.ResolveType(imported.ExternIndex)
+		if err != nil {
+			return fmt.Errorf("component/instance: import %q: %w", imported.Name, err)
+		}
+		instanceType, ok := typ.(binary.InstanceDesc)
+		if !ok {
+			return fmt.Errorf("component/instance: import %q has type %T, want instance", imported.Name, typ)
+		}
+		for name, required := range instanceType.CoreModules {
+			moduleBytes, ok := cfg.hostCoreModule(imported, name)
+			if !ok {
+				return fmt.Errorf("component/instance: no host core module registered for %q %q", imported.Name, name)
+			}
+			if err := binary.ValidateCoreModuleBytes(moduleBytes, required); err != nil {
+				return fmt.Errorf("component/instance: host core module %q %q: %w", imported.Name, name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (c *config) hostCoreModule(iface binary.Import, name string) ([]byte, bool) {
+	module, ok := c.coreModules[mkImportKey(iface.Name, name)]
+	if !ok && iface.Implements != "" {
+		module, ok = c.coreModules[mkImportKey(iface.Implements, name)]
+	}
+	return module, ok
 }
 
 func (c *config) registerImport(iface, name string, hi *hostImport) {
@@ -294,7 +402,20 @@ func (c *config) registerImport(iface, name string, hi *hostImport) {
 		}
 		return
 	}
+	if c.imports == nil {
+		c.imports = make(map[importKey]*hostImport)
+	}
+	hi.byteListArguments = c.byteListArguments
 	c.imports[key] = hi
+}
+
+func WithByteListArguments(option Option) Option {
+	return func(c *config) {
+		previous := c.byteListArguments
+		c.byteListArguments = true
+		defer func() { c.byteListArguments = previous }()
+		option(c)
+	}
 }
 
 // WithImport registers a Go implementation for a component import. iface is
@@ -320,7 +441,18 @@ func WithImport(iface, name string, fn HostFunc, params, results []binary.TypeDe
 // every Instantiate call recompiles its core modules from scratch.
 func WithCompileCache(cache *CompileCache) Option {
 	return func(c *config) {
+		if !c.compileCacheFixed {
+			c.compileCache = cache
+		}
+	}
+}
+
+// WithPreparedCompileCache keeps the decoded component and its compiled code
+// together when later options configure the guest.
+func WithPreparedCompileCache(cache *CompileCache) Option {
+	return func(c *config) {
 		c.compileCache = cache
+		c.compileCacheFixed = true
 	}
 }
 
@@ -346,9 +478,17 @@ func withResourcesHook(hook func(*handleTable)) Option {
 	}
 }
 
-// runResourceHooks invokes every hook cfg registered via withResourcesHook
-// against resources. Called once per Instantiate, immediately after
-// newHandleTable() by the graph engine (graph.go's instantiateGraph).
+func configureHostResources(cfg *config, resources *handleTable) {
+	for tag, fn := range cfg.hostResDtors {
+		resources.registerHostDtor(tag, fn)
+	}
+	// Report the WIT resource names in handle errors.
+	resources.setResourceNames(cfg.resourceTags)
+	runResourceHooks(cfg, resources)
+}
+
+// runResourceHooks invokes each registered hook on an instance or test
+// harness's handle table before a host function can use it.
 func runResourceHooks(cfg *config, resources *handleTable) {
 	for _, hook := range cfg.resourceHooks {
 		hook(resources)
@@ -395,7 +535,7 @@ func runResourceHooks(cfg *config, resources *handleTable) {
 // withResourceTag closes that gap: resourceCanonHostFunc/
 // resourceCanonHostFuncGraph, given a resource.new/drop/rep canon, try to
 // trace its TypeIdx back to an (iface, name) pair the same way
-// importInterfaceName resolves a lowered import's target (only possible
+// importedInterface resolves a lowered import's target (only possible
 // when the type index names a type-sort alias exporting from an *imported*
 // instance -- see effectiveResourceTypeIdx); if that succeeds and iface+
 // name is registered here, the REAL wasm-level index is translated to tag
@@ -415,8 +555,98 @@ func withImportCustom(iface, name string, fn HostFunc, fd binary.FuncDesc, resol
 
 func withResourceTag(iface, name string, tag uint32) Option {
 	return func(c *config) {
+		if c.resourceTags == nil {
+			c.resourceTags = make(map[importKey]uint32)
+		}
 		c.resourceTags[mkImportKey(iface, name)] = tag
 	}
+}
+
+func (c *config) hostResourceTag(iface binary.Import, name string) (uint32, bool) {
+	tag, ok := c.resourceTags[mkImportKey(iface.Name, name)]
+	if !ok && iface.Implements != "" {
+		tag, ok = c.resourceTags[mkImportKey(iface.Implements, name)]
+	}
+	return tag, ok
+}
+
+// Explicit registrations must honor equality bounds, including aliases to
+// resources from earlier interfaces. Omitted aliases inherit their identity.
+func validateHostResourceEquality(comp *binary.Component, cfg *config) error {
+	if len(cfg.resourceTags) == 0 {
+		return nil
+	}
+	for _, imported := range comp.Imports {
+		if imported.ExternType != 0x05 {
+			continue
+		}
+		td, err := comp.ResolveType(imported.ExternIndex)
+		if err != nil {
+			return err
+		}
+		iface, ok := td.(binary.InstanceDesc)
+		if !ok {
+			continue
+		}
+		var localTags map[string]uint32
+		for member := range iface.TypeExports {
+			actual, supplied := cfg.hostResourceTag(imported, member)
+			if !supplied {
+				continue
+			}
+			canonical, outerIndex, outer := iface.CanonicalResourceExport(member)
+			var expected uint32
+			var known bool
+			if outer {
+				expected, known = registeredResourceTag(comp, cfg, outerIndex, 0)
+			} else if canonical != "" && canonical != member {
+				expected, known = cfg.hostResourceTag(imported, canonical)
+				if !known {
+					expected, known = localTags[canonical]
+					if !known {
+						if localTags == nil {
+							localTags = make(map[string]uint32)
+						}
+						localTags[canonical] = actual
+					}
+				}
+			}
+			if known && actual != expected {
+				return fmt.Errorf("component/instance: import %q export %q: mismatched resource types", imported.Name, member)
+			}
+		}
+	}
+	for key := range cfg.resourceTags {
+		if strings.ContainsRune(key.iface, '#') {
+			return validateNestedResourceTags(comp, cfg)
+		}
+	}
+	return nil
+}
+
+func validateNestedResourceTags(comp *binary.Component, cfg *config) error {
+	for _, alias := range comp.Aliases {
+		if alias.Sort != 0x03 || alias.TargetKind != 0x00 {
+			continue
+		}
+		iface, err := importedInterface(comp, alias.InstanceIdx)
+		if err != nil || !strings.ContainsRune(iface.Name, '#') {
+			continue
+		}
+		actual, supplied := cfg.hostResourceTag(iface, alias.Name)
+		if !supplied {
+			continue
+		}
+		resource, ok := comp.DeclaredResourceExport(alias.InstanceIdx, alias.Name)
+		if !ok {
+			continue
+		}
+		expected, known := declaredResourceTag(comp, cfg, resource, 0)
+		if known && actual != expected {
+			return fmt.Errorf("component/instance: import %q export %q: mismatched resource types", iface.Name, alias.Name)
+		}
+	}
+	return nil
 }
 
 // effectiveResourceTypeIdx translates canon.TypeIdx to the caller-chosen
@@ -424,14 +654,52 @@ func withResourceTag(iface, name string, tag uint32) Option {
 // resource it names, if any; otherwise it returns canon.TypeIdx unchanged.
 // See withResourceTag's doc for why this translation must happen at all.
 func effectiveResourceTypeIdx(comp *binary.Component, cfg *config, typeIdx uint32) uint32 {
-	iface, name, ok := resolveImportedResourceName(comp, typeIdx)
-	if !ok {
+	if len(cfg.resourceTags) == 0 {
 		return typeIdx
 	}
-	if tag, ok := cfg.resourceTags[mkImportKey(iface, name)]; ok {
+	if tag, ok := registeredResourceTag(comp, cfg, typeIdx, 0); ok {
 		return tag
 	}
 	return typeIdx
+}
+
+func registeredResourceTag(comp *binary.Component, cfg *config, typeIdx uint32, depth int) (uint32, bool) {
+	if depth > maxResourceWalkDepth {
+		return 0, false
+	}
+	alias, ok := resourceExportAlias(comp, comp.ResourceDefIndex(typeIdx))
+	if !ok {
+		return 0, false
+	}
+	iface, err := importedInterface(comp, alias.InstanceIdx)
+	if err != nil {
+		return 0, false
+	}
+	if tag, ok := cfg.hostResourceTag(iface, alias.Name); ok {
+		return tag, true
+	}
+	resource, ok := comp.DeclaredResourceExport(alias.InstanceIdx, alias.Name)
+	if !ok {
+		return 0, false
+	}
+	return declaredResourceTag(comp, cfg, resource, depth+1)
+}
+
+func declaredResourceTag(comp *binary.Component, cfg *config, resource binary.DeclaredResource, depth int) (uint32, bool) {
+	if resource.Name != "" {
+		return cfg.hostResourceTag(resource.Interface, resource.Name)
+	}
+	return registeredResourceTag(comp, cfg, resource.TypeIndex, depth)
+}
+
+// resourceTag resolves host registrations before falling back to a composed
+// component's own canonical resource types.
+func resourceTag(comp *binary.Component, cfg *config, idx uint32) uint32 {
+	tag := effectiveResourceTypeIdx(comp, cfg, idx)
+	if tag == idx && cfg.resCanon != nil {
+		tag = cfg.resCanon(idx)
+	}
+	return tag
 }
 
 // resolveImportedResourceName reports the (imported interface, exported
@@ -446,22 +714,32 @@ func effectiveResourceTypeIdx(comp *binary.Component, cfg *config, typeIdx uint3
 // alias of some other shape, or a Component with no TypeSpace (e.g. a
 // hand-built test Component that never went through Decode).
 func resolveImportedResourceName(comp *binary.Component, typeIdx uint32) (iface, name string, ok bool) {
-	if int(typeIdx) >= len(comp.TypeSpace) {
-		return "", "", false
+	im, name, ok := resolveImportedResource(comp, typeIdx)
+	return im.Name, name, ok
+}
+
+func resolveImportedResource(comp *binary.Component, typeIdx uint32) (iface binary.Import, name string, ok bool) {
+	al, ok := resourceExportAlias(comp, typeIdx)
+	if !ok {
+		return binary.Import{}, "", false
 	}
-	entry := comp.TypeSpace[typeIdx]
-	if entry.Kind != binary.TypeSpaceAlias || int(entry.Alias) >= len(comp.Aliases) {
-		return "", "", false
-	}
-	al := comp.Aliases[entry.Alias]
-	if al.Sort != 0x03 || al.TargetKind != 0x00 { // type-sort export alias
-		return "", "", false
-	}
-	ifaceName, err := importInterfaceName(comp, al.InstanceIdx)
+	iface, err := importedInterface(comp, al.InstanceIdx)
 	if err != nil {
-		return "", "", false
+		return binary.Import{}, "", false
 	}
-	return ifaceName, al.Name, true
+	return iface, al.Name, true
+}
+
+func resourceExportAlias(comp *binary.Component, index uint32) (binary.AliasDef, bool) {
+	if uint64(index) >= uint64(len(comp.TypeSpace)) {
+		return binary.AliasDef{}, false
+	}
+	entry := comp.TypeSpace[index]
+	if entry.Kind != binary.TypeSpaceAlias || uint64(entry.Alias) >= uint64(len(comp.Aliases)) {
+		return binary.AliasDef{}, false
+	}
+	alias := comp.Aliases[entry.Alias]
+	return alias, alias.Sort == 0x03 && alias.TargetKind == 0x00
 }
 
 // aliasTarget is a resolved (instance index, export name) pair naming what an
@@ -498,93 +776,110 @@ func resourceCanonHostFunc(comp *binary.Component, cfg *config, resources *handl
 
 	switch canon.Kind {
 	case 0x02: // resource.new: rep:i32 -> handle:i32
-		fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
-			rep := api.DecodeU32(stack[0])
-			stack[0] = api.EncodeU32(resources.NewOwn(typeIdx, rep))
-		})
-		return hostFuncDef{fn: fn, params: []api.ValueType{api.ValueTypeI32}, results: []api.ValueType{api.ValueTypeI32}}, nil
+		return resourceNewBuiltin(nil, resources, typeIdx), nil
 
 	case 0x03: // resource.drop: handle:i32 -> ()
-		fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
-			h := api.DecodeU32(stack[0])
-			if err := resources.Drop(typeIdx, h); err != nil {
-				panic(fmt.Errorf("component/instance: resource.drop (type %d): %w", typeIdx, err))
+		fn := api.GoI32ConsumerFunc(func(_ context.Context, handle uint32) error {
+			if err := resources.Drop(typeIdx, handle); err != nil {
+				return fmt.Errorf("component/instance: resource.drop (type %d): %w", typeIdx, err)
 			}
+			return nil
 		})
 		return hostFuncDef{fn: fn, params: []api.ValueType{api.ValueTypeI32}, results: nil}, nil
 
 	case 0x04: // resource.rep: handle:i32 -> rep:i32
-		fn := api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
-			h := api.DecodeU32(stack[0])
-			rep, err := resources.Rep(typeIdx, h)
-			if err != nil {
-				panic(fmt.Errorf("component/instance: resource.rep (type %d): %w", typeIdx, err))
-			}
-			stack[0] = api.EncodeU32(rep)
-		})
-		return hostFuncDef{fn: fn, params: []api.ValueType{api.ValueTypeI32}, results: []api.ValueType{api.ValueTypeI32}}, nil
+		return resourceRepBuiltin(resources, typeIdx), nil
 
 	default:
 		return hostFuncDef{}, fmt.Errorf("component/instance: inline export %q: unsupported resource canon kind %#x", name, canon.Kind)
 	}
 }
 
-// importInterfaceName maps a component instance index to the imported
-// interface's name. The component instance index space is the imported
-// instances in import order (nested component instances are already rejected).
-func importInterfaceName(comp *binary.Component, instIdx uint32) (string, error) {
+func resourceNewBuiltin(in *Instance, resources *handleTable, typeIdx uint32) hostFuncDef {
+	fn := api.GoI32UnaryFunc(func(rep uint32) (uint32, error) {
+		if in != nil && !in.mayLeave {
+			return 0, fmt.Errorf("component/instance: resource.new: cannot leave component instance")
+		}
+		return resources.TryNewOwn(typeIdx, rep)
+	})
+	return hostFuncDef{fn: fn, params: []api.ValueType{api.ValueTypeI32}, results: []api.ValueType{api.ValueTypeI32}}
+}
+
+func resourceRepBuiltin(resources *handleTable, typeIdx uint32) hostFuncDef {
+	fn := api.GoI32UnaryFunc(func(handle uint32) (uint32, error) {
+		rep, err := resources.Rep(typeIdx, handle)
+		if err != nil {
+			return 0, fmt.Errorf("component/instance: resource.rep (type %d): %w", typeIdx, err)
+		}
+		return rep, nil
+	})
+	return hostFuncDef{fn: fn, params: []api.ValueType{api.ValueTypeI32}, results: []api.ValueType{api.ValueTypeI32}}
+}
+
+// importedInterface resolves an instance index to its imported interface.
+// Export declarations introduce another index for the same underlying import.
+func importedInterface(comp *binary.Component, instIdx uint32) (binary.Import, error) {
+	if len(comp.ComponentInstanceSpace) != 0 {
+		index := instIdx
+		for depth := 0; depth < 64 && uint64(index) < uint64(len(comp.ComponentInstanceSpace)); depth++ {
+			entry := comp.ComponentInstanceSpace[index]
+			switch entry.Kind {
+			case binary.ComponentInstanceFromImport:
+				if uint64(entry.Import) >= uint64(len(comp.Imports)) {
+					break
+				}
+				return comp.Imports[entry.Import], nil
+			case binary.ComponentInstanceFromExport:
+				if uint64(entry.Export) >= uint64(len(comp.Exports)) {
+					break
+				}
+				index = comp.Exports[entry.Export].ExternIndex
+				continue
+			case binary.ComponentInstanceFromAlias:
+				if uint64(entry.Alias) >= uint64(len(comp.Aliases)) {
+					break
+				}
+				alias := comp.Aliases[entry.Alias]
+				if alias.Sort != 0x05 || alias.TargetKind != 0x00 {
+					break
+				}
+				base, err := importedInterface(comp, alias.InstanceIdx)
+				if err != nil {
+					break
+				}
+				return base.NestedInstance(alias.Name), nil
+			}
+			break
+		}
+		return binary.Import{}, fmt.Errorf("component instance index %d does not identify an imported interface", instIdx)
+	}
 	count := uint32(0)
 	for _, im := range comp.Imports {
 		if im.ExternType != 0x05 { // instance
 			continue
 		}
 		if count == instIdx {
-			return im.Name, nil
+			return im, nil
 		}
 		count++
 	}
-	return "", fmt.Errorf("component instance index %d out of range of %d imported instances", instIdx, count)
+	return binary.Import{}, fmt.Errorf("component instance index %d out of range of %d imported instances", instIdx, count)
 }
 
-// resolvePostReturnFunc looks for a post-return option (CanonOpt kind 0x05)
-// on canon and, if present, resolves its core func index through the same
-// core func index space bindFuncExport used for the lift itself (canon-
-// produced funcs first, then coreFuncAliases), returning the core export
-// name to call. It fails loud if the post-return func targets a different
-// core instance than the lift's own core func (mainInstIdx) -- cross-instance
-// post-return is not needed by any shape this package supports and would
-// otherwise silently call the wrong module's export. Returns "", nil if the
-// lift declares no post-return.
-func resolvePostReturnFunc(canon binary.Canon, coreFuncAliases []aliasTarget, numProducedCoreFuncs int, mainInstIdx uint32) (string, error) {
-	for _, opt := range canon.Opts {
-		if opt.Kind != 0x05 { // post-return
-			continue
-		}
-		cfi := int(opt.Idx)
-		if cfi < numProducedCoreFuncs {
-			return "", fmt.Errorf("post-return core func %d is a canon-produced func (lower/resource.*) rather than a real core export; unsupported", cfi)
-		}
-		ai := cfi - numProducedCoreFuncs
-		if ai >= len(coreFuncAliases) {
-			return "", fmt.Errorf("post-return core func %d out of range of the core func index space (%d canon-produced funcs + %d aliases)", cfi, numProducedCoreFuncs, len(coreFuncAliases))
-		}
-		tgt := coreFuncAliases[ai]
-		if tgt.instIdx != mainInstIdx {
-			return "", fmt.Errorf("post-return core func targets core instance %d, but the lift's core func targets core instance %d; cross-instance post-return is not supported", tgt.instIdx, mainInstIdx)
-		}
-		return tgt.name, nil
+func (cfg *config) hostInterfaceFunc(iface binary.Import, name string) *hostImport {
+	hi := cfg.imports[mkImportKey(iface.Name, name)]
+	if hi == nil && iface.Implements != "" {
+		hi = cfg.imports[mkImportKey(iface.Implements, name)]
 	}
-	return "", nil
+	return hi
 }
 
 // validateShimComponent rejects any nested component that is not a pure
-// re-export shim: every func it exports must resolve directly to one of its
-// own func imports (see shimFuncImportNames), with nothing else in the
-// nested component able to produce a func-sort index. A func-sort alias is
-// also rejected even though the shims this milestone targets never emit one
-// -- allowing it would silently mis-index shimFuncImportNames, which only
-// accounts for imports.
+// re-export shim. Its functions come from imports and their re-exports.
 func validateShimComponent(nested *binary.Component) error {
+	if nested.Start != nil || len(nested.ValueSpace) != 0 {
+		return fmt.Errorf("not a pure re-export shim (has a component start or value)")
+	}
 	if len(nested.CoreModules) > 0 || len(nested.CoreInstances) > 0 || len(nested.Canons) > 0 ||
 		len(nested.Instances) > 0 || len(nested.NestedComponents) > 0 {
 		return fmt.Errorf("not a pure re-export shim (has core module(s), core instance(s), canon(s), nested instance(s), or further nested component(s))")
@@ -594,19 +889,43 @@ func validateShimComponent(nested *binary.Component) error {
 			return fmt.Errorf("not a pure re-export shim (has a func-sort alias)")
 		}
 	}
+	for _, exp := range nested.Exports {
+		if exp.ExternType == 0x05 {
+			return fmt.Errorf("instance exports require nested component binding")
+		}
+	}
 	return nil
 }
 
-// shimFuncImportNames returns nested's func-sort import names in the order
-// they occupy the func index space -- i.e. every import whose ExternType is
-// func (0x01), in declaration order. validateShimComponent guarantees these
-// are the shim's only possible func-sort producers, so a func export's
-// ExternIndex indexes directly into this list.
+// shimFuncImportNames maps function indices to the original import, including
+// aliases introduced by the shim's own export declarations.
 func shimFuncImportNames(nested *binary.Component) []string {
-	var names []string
-	for _, im := range nested.Imports {
-		if im.ExternType == 0x01 {
-			names = append(names, im.Name)
+	if len(nested.ComponentFuncSpace) == 0 {
+		var names []string
+		for _, im := range nested.Imports {
+			if im.ExternType == 0x01 {
+				names = append(names, im.Name)
+			}
+		}
+		return names
+	}
+	names := make([]string, len(nested.ComponentFuncSpace))
+	for index, entry := range nested.ComponentFuncSpace {
+		switch entry.Kind {
+		case binary.ComponentFuncFromImport:
+			if uint64(entry.Import) < uint64(len(nested.Imports)) {
+				im := nested.Imports[entry.Import]
+				if im.ExternType == 0x01 {
+					names[index] = im.Name
+				}
+			}
+		case binary.ComponentFuncFromExport:
+			if uint64(entry.Export) < uint64(len(nested.Exports)) {
+				exp := nested.Exports[entry.Export]
+				if exp.ExternType == 0x01 && uint64(exp.ExternIndex) < uint64(index) {
+					names[index] = names[exp.ExternIndex]
+				}
+			}
 		}
 	}
 	return names
@@ -634,7 +953,8 @@ func shimFuncImportNames(nested *binary.Component) []string {
 // canonMemoryAndRealloc). A lowered import whose consumer is a real core
 // module with its own memory passes nil, nil, since there the runtime caller
 // already is the right module.
-func buildHostWrapper(in *Instance, iface, funcName string, hi *hostImport, resources *handleTable, memOverride api.Module, reallocOverride api.Function) (api.GoModuleFunction, []api.ValueType, []api.ValueType, error) {
+func buildHostWrapper(in *Instance, iface, funcName string, hi *hostImport, resources *handleTable, memOverride api.Module, reallocOverride api.Function, encodings ...abi.StringEncoding) (api.GoModuleFunction, []api.ValueType, []api.ValueType, error) {
+	encoding := defaultStringEncoding(encodings)
 	var fd binary.FuncDesc
 	var resolve abi.Resolver
 	if hi.customFD != nil {
@@ -712,12 +1032,29 @@ func buildHostWrapper(in *Instance, iface, funcName string, hi *hostImport, reso
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("component/instance: import %q func %q params: %w", iface, funcName, err)
 	}
-	resultCount, resultPT, resultUsesMem, err := buildHostResultPlan(fd, resolve)
+	if hi.asyncTarget != nil {
+		deferOwnedArgs(paramPlans, resolve)
+	}
+	resultCount, resultPT, resultUsesMem, nested, err := buildHostResultPlan(fd, resolve)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("component/instance: import %q func %q results: %w", iface, funcName, err)
 	}
+	moveNestedOwn := hi.asyncTarget != nil && hasNestedOwnedResources(resultPT, resolve)
+	if !paramsSpill && outPtrIdx < 0 && resultCount <= 1 {
+		if forward := bindFlatIntegerDelegate(in, hi, paramPlans, resultPT, resolve, apiParams, apiResults); forward != nil {
+			return forward, apiParams, apiResults, nil
+		}
+	}
+
+	// The canonical realloc target is fixed at binding time. Guest-to-guest
+	// calls retain their allocator's context slots.
+	fixedRealloc := abi.Realloc{Call: coreReallocCall(reallocOverride)}
+	if hi.asyncTarget == nil {
+		fixedRealloc = in.isolateRealloc(fixedRealloc)
+	}
 
 	fn := api.GoModuleFunc(func(ctx context.Context, mod api.Module, stack []uint64) {
+		requireMayLeave(in, "canon lower")
 		if hi.lineage {
 			panic(fmt.Errorf("component/instance: host import %q %q: wasm trap: cannot enter component instance", iface, funcName))
 		}
@@ -727,21 +1064,21 @@ func buildHostWrapper(in *Instance, iface, funcName string, hi *hostImport, reso
 		}
 		var args []abi.Value
 		var lent []lentHandle
+		var err error
 		if paramsSpill {
-			args, lent, err = liftHostArgsSpilled(in, paramPlans, paramTupleDesc, resolve, api.DecodeU32(stack[0]), memMod, resources)
+			args, lent, err = liftHostArgsSpilled(in, paramPlans, paramTupleDesc, resolve, api.DecodeU32(stack[0]), memMod, resources, encoding, hi.byteListArguments)
 		} else {
-			args, lent, err = liftHostArgsPlanned(in, paramPlans, resolve, stack, memMod, resources)
+			args, lent, err = liftHostArgsPlanned(in, paramPlans, resolve, stack, memMod, resources, encoding, hi.byteListArguments)
 		}
-		if err != nil {
-			panic(fmt.Errorf("component/instance: host import %q %q: %w", iface, funcName, err))
-		}
-		// Release each borrow<T> arg's lend now that the call is about to run
-		// and complete -- borrow lifetime is exactly this call.
+		// Release borrows even if lifting a later argument failed.
 		defer func() {
 			for _, l := range lent {
 				_ = resources.Unlend(l.tag, l.handle) //nolint:errcheck // best-effort release
 			}
 		}()
+		if err != nil {
+			panic(fmt.Errorf("component/instance: host import %q %q: %w", iface, funcName, err))
+		}
 		// A sync canon lower whose callee is an async lift (callback or
 		// stackful) is a potential block (docs/component-model-async-
 		// stackful-design.md §4.3): a composition delegate
@@ -769,7 +1106,19 @@ func buildHostWrapper(in *Instance, iface, funcName string, hi *hostImport, reso
 			// never block); outside instantiation a host-entry sync call with
 			// no task keeps the pre-existing drive-and-deadlock-detect
 			// behavior other suites rely on.
-			if t := in.activeTask; (t != nil && t.syncImplicit) || (in.sched.instantiating && t == nil) {
+			if t := in.activeTask; t != nil && t.syncImplicit && in.activeThread == nil {
+				// A sync task may enter an async-typed callee when another ready
+				// thread of this exact component instance can use the stack. The
+				// callee may still finish eagerly, in which case no switch occurs.
+				// Ready sibling-instance work is deliberately excluded.
+				ready := in.sched.readyForInstance(in)
+				if ready == nil {
+					panic(fmt.Errorf("component/instance: host import %q %q: cannot block a synchronous task before returning", iface, funcName))
+				}
+				if blocker, ok := ready.(taskBlocker); ok {
+					prepareThreadResume(ctx, blocker, true)
+				}
+			} else if in.sched.instantiating && t == nil {
 				panic(fmt.Errorf("component/instance: host import %q %q: cannot block a synchronous task before returning", iface, funcName))
 			}
 			// §4.4 (generalized by Feature 1 §1.4): when the CALLER is
@@ -783,7 +1132,7 @@ func buildHostWrapper(in *Instance, iface, funcName string, hi *hostImport, reso
 			// unaffected (t.blocker() nil there) and keeps using hi.fn
 			// exactly as before.
 			if t := in.activeTask; t != nil {
-				blockingCaller = t.blocker()
+				blockingCaller = in.currentBlocker()
 			}
 		}
 
@@ -799,22 +1148,77 @@ func buildHostWrapper(in *Instance, iface, funcName string, hi *hostImport, reso
 			}
 			if blockingCaller != nil {
 				results, err = startDelegatedFromBlocker(ctx, blockingCaller, hi.asyncTarget, args)
+			} else if hi.instanceFn != nil {
+				results, err = hi.instanceFn(newHostCall(ctx, in), args)
 			} else {
-				results, err = hi.fn(ctx, args)
+				delegateCtx := ctx
+				if tgt := hi.asyncTarget; tgt != nil {
+					var active *task
+					if in != nil {
+						active = in.activeTask
+					}
+					delegateCtx = resumableTaskContext(ctx, active)
+					if tgt.be != nil && !tgt.be.asyncCallback && !tgt.be.stackful {
+						delegateCtx = api.SynchronousReentryContext(delegateCtx)
+					}
+				}
+				results, err = hi.fn(delegateCtx, args)
 			}
 		}()
 		if err != nil {
 			panic(fmt.Errorf("component/instance: host import %q %q: %w", iface, funcName, err))
 		}
-		var realloc abi.Realloc
-		if reallocOverride != nil {
-			realloc = reallocOfFunc(ctx, reallocOverride)
+		if moveNestedOwn && len(results) == 1 {
+			results[0], err = moveNestedOwnedResult(hi.asyncTarget, resources, results[0])
+			if err != nil {
+				panic(fmt.Errorf("component/instance: host import %q %q result: %w", iface, funcName, err))
+			}
 		}
-		if err := lowerHostResultsPlanned(ctx, resultCount, resultPT, resultUsesMem, resolve, results, stack, memMod, resources, outPtrIdx, realloc); err != nil {
+		var realloc abi.Realloc
+		if resultUsesMem {
+			if fixedRealloc.Call != nil {
+				realloc = fixedRealloc
+				realloc.Ctx = ctx
+				if memMod != nil {
+					realloc.Memory = memMod.Memory()
+				}
+			} else if memMod != nil {
+				realloc = reallocOf(ctx, memMod)
+				if hi.asyncTarget == nil {
+					realloc = in.isolateRealloc(realloc)
+				}
+			}
+		}
+		realloc.Encoding = encoding
+		if err := lowerHostResultsPlanned(ctx, resultCount, resultPT, resultUsesMem, nested, resolve, results, stack, memMod, resources, outPtrIdx, realloc); err != nil {
 			panic(fmt.Errorf("component/instance: host import %q %q: %w", iface, funcName, err))
 		}
 	})
-	return fn, apiParams, apiResults, nil
+	// For an unbound synchronous adapter, Go executes through the shim.
+	// Direct forwarding through that path regresses hot HTTP field calls on Go.
+	if memOverride == nil && runtime.Compiler != "tinygo" {
+		return fn, apiParams, apiResults, nil
+	}
+	return bindHostWrapperMemory(fn, hi, memOverride, paramsSpill || outPtrIdx >= 0 || resultUsesMem, paramPlans), apiParams, apiResults, nil
+}
+
+func bindHostWrapperMemory(fn api.GoModuleFunc, hi *hostImport, memory api.Module, needsMemory bool, params []hostParamPlan) api.GoModuleFunction {
+	if hi.asyncTarget != nil {
+		return fn
+	}
+	if memory == nil {
+		if needsMemory {
+			return fn
+		}
+		for _, plan := range params {
+			if plan.usesMem {
+				return fn
+			}
+		}
+	}
+	return api.GoStackFunc(func(ctx context.Context, stack []uint64) {
+		fn(ctx, memory, stack)
+	})
 }
 
 // synthFuncDesc builds a binary.FuncDesc plus a resolver from the caller's
@@ -888,11 +1292,22 @@ func flattenResultRefs(fd binary.FuncDesc, resolve abi.Resolver) ([]string, erro
 // that liftHostArgs otherwise re-derives on every guest->host call, hoisted out
 // of the hot path (buildHostWrapper computes these once; see liftHostArgsPlanned).
 type hostParamPlan struct {
-	pt       binary.TypeDesc
-	flat     []string // precomputed abi.Flatten(pt)
-	usesMem  bool
-	isBorrow bool
-	borrowRT uint32 // valid when isBorrow
+	pt         binary.TypeDesc
+	flat       []string // precomputed abi.Flatten(pt)
+	scalar     string   // primitive name when it lifts directly from one core value
+	usesMem    bool
+	hasHandles bool
+	deferOwn   bool
+	byteList   bool
+}
+
+// Delegates keep the caller's handles live until the callee's arguments have
+// been lowered successfully, including any borrow handles it needs to mint.
+func deferOwnedArgs(plans []hostParamPlan, resolve abi.Resolver) {
+	for i := range plans {
+		p := &plans[i]
+		p.deferOwn = p.hasHandles && typeContainsHandle(p.pt, resolve, 0, ownedResource)
+	}
 }
 
 // buildHostParamPlans precomputes the per-param lift plan for fd. Errors
@@ -905,18 +1320,15 @@ func buildHostParamPlans(fd binary.FuncDesc, resolve abi.Resolver) ([]hostParamP
 		if err != nil {
 			return nil, fmt.Errorf("param %d: %w", i, err)
 		}
-		if typeContainsAsyncValueNested(pt, resolve, 0) {
-			return nil, fmt.Errorf("param %d: stream/future/error-context nested inside a composite type is not supported by this milestone", i)
-		}
 		flat, err := abi.Flatten(pt, resolve)
 		if err != nil {
 			return nil, fmt.Errorf("param %d: %w", i, err)
 		}
-		pp := hostParamPlan{pt: pt, flat: flat, usesMem: usesMemory(pt, resolve)}
-		if bd, ok := pt.(binary.BorrowDesc); ok {
-			pp.isBorrow, pp.borrowRT = true, bd.ResourceType
+		plans[i] = hostParamPlan{pt: pt, flat: flat, usesMem: usesMemory(pt, resolve),
+			hasHandles: typeContainsResource(pt, resolve, 0), byteList: abi.IsByteList(pt, resolve)}
+		if scalar, ok := pt.(binary.PrimitiveDesc); ok && len(flat) == 1 {
+			plans[i].scalar = scalar.Prim
 		}
-		plans[i] = pp
 	}
 	return plans, nil
 }
@@ -931,7 +1343,7 @@ func liftHostArgs(in *Instance, fd binary.FuncDesc, resolve abi.Resolver, stack 
 	if err != nil {
 		return nil, nil, err
 	}
-	return liftHostArgsPlanned(in, plans, resolve, stack, mod, resources)
+	return liftHostArgsPlanned(in, plans, resolve, stack, mod, resources, abi.UTF8, false)
 }
 
 // liftHostArgsPlanned is liftHostArgs with the per-param resolve/flatten/
@@ -940,24 +1352,30 @@ func liftHostArgs(in *Instance, fd binary.FuncDesc, resolve abi.Resolver, stack 
 // then resolves that handle to the host rep it names via resources, so the
 // HostFunc receives the rep, not the raw handle -- see resolveHandleArg.
 // resolve is still needed for LiftFlat's composite tree-walk.
-func liftHostArgsPlanned(in *Instance, plans []hostParamPlan, resolve abi.Resolver, stack []uint64, mod api.Module, resources *handleTable) ([]abi.Value, []lentHandle, error) {
-	mem, memAvailable := memoryBytesOf(mod)
+func liftHostArgsPlanned(in *Instance, plans []hostParamPlan, resolve abi.Resolver, stack []uint64, mod api.Module, resources *handleTable, encoding abi.StringEncoding, byteLists bool) ([]abi.Value, []lentHandle, error) {
+	var mem []byte
+	var memAvailable bool
 	args := make([]abi.Value, len(plans))
 	var lent []lentHandle
+	lend := func(tag, handle uint32) {
+		if err := resources.Lend(tag, handle); err == nil {
+			lent = append(lent, lentHandle{tag, handle})
+		}
+	}
 	pos := 0
 	for i := range plans {
 		pp := &plans[i]
 		if pp.usesMem && !memAvailable {
-			return nil, lent, fmt.Errorf("param %d requires linear memory (string/list), but the calling module has none", i)
-		}
-		cvs := make([]abi.CoreValue, len(pp.flat))
-		for k := range pp.flat {
-			if pos+k >= len(stack) {
-				return nil, lent, fmt.Errorf("param %d: core stack underflow (need %d values, have %d)", i, pos+len(pp.flat), len(stack))
+			mem, memAvailable = memoryBytesOf(mod)
+			if !memAvailable {
+				return nil, lent, fmt.Errorf("param %d requires linear memory (string/list), but the calling module has none", i)
 			}
-			cvs[k] = abi.CoreValue{Kind: pp.flat[k], Bits: stack[pos+k]}
 		}
-		v, err := abi.LiftFlat(cvs, pp.pt, resolve, mem)
+		end := pos + len(pp.flat)
+		if end > len(stack) {
+			return nil, lent, fmt.Errorf("param %d: core stack underflow (need %d values, have %d)", i, end, len(stack))
+		}
+		v, err := pp.liftFlat(encoding, stack[pos:end], resolve, mem, byteLists)
 		if err != nil {
 			return nil, lent, fmt.Errorf("param %d: lift: %w", i, err)
 		}
@@ -966,21 +1384,24 @@ func liftHostArgsPlanned(in *Instance, plans []hostParamPlan, resolve abi.Resolv
 		// call) traps -- "cannot remove owned resource while borrowed". The lend
 		// is released after the call (see the wrapper's Unlend). Done before
 		// resolveHandleArg so a same-arg-list own-take sees the lend.
-		if pp.isBorrow {
-			if h, ok := v.(uint32); ok {
-				if err := resources.Lend(pp.borrowRT, h); err == nil {
-					lent = append(lent, lentHandle{pp.borrowRT, h})
-				}
-			}
-		}
-		v, err = resolveHandleArg(in, resources, nil, pp.pt, v)
+		v, err = pp.liftHandles(in, resources, resolve, v, lend)
 		if err != nil {
 			return nil, lent, fmt.Errorf("param %d: %w", i, err)
 		}
 		args[i] = v
-		pos += len(pp.flat)
+		pos = end
 	}
 	return args, lent, nil
+}
+
+func (p *hostParamPlan) liftFlat(encoding abi.StringEncoding, stack []uint64, resolve abi.Resolver, mem []byte, byteLists bool) (abi.Value, error) {
+	if byteLists && p.byteList {
+		return abi.LiftByteList(mem, uint32(stack[0]), uint32(stack[1]))
+	}
+	if p.scalar != "" {
+		return abi.LiftScalarPrimitive(abi.CoreValue{Kind: p.flat[0], Bits: stack[0]}, p.scalar)
+	}
+	return encoding.LiftFlatStack(stack, p.flat, p.pt, resolve, mem)
 }
 
 // liftHostArgsSpilled is liftHostArgsPlanned's counterpart for a param list
@@ -995,12 +1416,12 @@ func liftHostArgsPlanned(in *Instance, plans []hostParamPlan, resolve abi.Resolv
 // liftHostArgsPlanned's, just sourced from the loaded tuple's elements
 // instead of per-plan LiftFlat calls -- see async_host_import.go's
 // liftAsyncHostArgsSpilled for the async-lower twin of this function.
-func liftHostArgsSpilled(in *Instance, plans []hostParamPlan, tupleDesc binary.TupleDesc, resolve abi.Resolver, ptr uint32, mod api.Module, resources *handleTable) ([]abi.Value, []lentHandle, error) {
+func liftHostArgsSpilled(in *Instance, plans []hostParamPlan, tupleDesc binary.TupleDesc, resolve abi.Resolver, ptr uint32, mod api.Module, resources *handleTable, encoding abi.StringEncoding, byteLists bool) ([]abi.Value, []lentHandle, error) {
 	mem, memAvailable := memoryBytesOf(mod)
 	if !memAvailable {
 		return nil, nil, fmt.Errorf("parameter list spills to memory (flattens beyond the flat limit), but the calling module has no memory")
 	}
-	tupleVal, err := abi.Load(mem, ptr, tupleDesc, resolve)
+	tupleVal, err := encoding.LoadArgumentTuple(mem, ptr, tupleDesc, resolve, byteLists)
 	if err != nil {
 		return nil, nil, fmt.Errorf("spilled parameter list: %w", err)
 	}
@@ -1010,17 +1431,15 @@ func liftHostArgsSpilled(in *Instance, plans []hostParamPlan, tupleDesc binary.T
 	}
 	args := make([]abi.Value, len(plans))
 	var lent []lentHandle
+	lend := func(tag, handle uint32) {
+		if err := resources.Lend(tag, handle); err == nil {
+			lent = append(lent, lentHandle{tag, handle})
+		}
+	}
 	for i := range plans {
 		pp := &plans[i]
 		v := raw[i]
-		if pp.isBorrow {
-			if h, ok := v.(uint32); ok {
-				if err := resources.Lend(pp.borrowRT, h); err == nil {
-					lent = append(lent, lentHandle{pp.borrowRT, h})
-				}
-			}
-		}
-		v, err = resolveHandleArg(in, resources, nil, pp.pt, v)
+		v, err = pp.liftHandles(in, resources, resolve, v, lend)
 		if err != nil {
 			return nil, lent, fmt.Errorf("param %d: %w", i, err)
 		}
@@ -1036,6 +1455,27 @@ type lentHandle struct {
 	handle uint32
 }
 
+func (p *hostParamPlan) liftHandles(in *Instance, resources *handleTable, resolve abi.Resolver, value abi.Value, lend func(tag, handle uint32)) (abi.Value, error) {
+	if !p.hasHandles {
+		return value, nil
+	}
+	return walkHandleValue(value, p.pt, resolve, func(v abi.Value, t binary.TypeDesc, _ int) (abi.Value, error) {
+		if own, ok := t.(binary.OwnDesc); ok && p.deferOwn {
+			handle, ok := v.(uint32)
+			if !ok {
+				return nil, fmt.Errorf("own<%s> arg: expected a uint32 handle, got %T", resources.shortTypeName(own.ResourceType), v)
+			}
+			return pendingOwnedArg{source: resources, tag: own.ResourceType, handle: handle}, nil
+		}
+		if b, ok := t.(binary.BorrowDesc); ok {
+			if h, ok := v.(uint32); ok {
+				lend(b.ResourceType, h)
+			}
+		}
+		return resolveHandleArg(in, resources, nil, resolve, t, v)
+	}, 0)
+}
+
 // resolveHandleArg translates a lifted own<T>/borrow<T> argument -- a bare
 // guest handle (uint32), per abi's own/borrow-as-i32 mapping -- into the host
 // rep it names, via resources. own consumes the handle (ownership transfers
@@ -1048,7 +1488,7 @@ type lentHandle struct {
 // instance's scheduler it belongs to (requireSchedulable, stream_host.go).
 // nil is safe: requireSchedulable treats a nil Instance as unchecked, which
 // only pure resource-handle unit tests (no stream/future args) ever hit.
-func resolveHandleArg(in *Instance, resources *handleTable, canon func(uint32) uint32, pt binary.TypeDesc, v abi.Value) (abi.Value, error) {
+func resolveHandleArg(in *Instance, resources *handleTable, canon func(uint32) uint32, resolve abi.Resolver, pt binary.TypeDesc, v abi.Value) (abi.Value, error) {
 	tag := func(rt uint32) uint32 {
 		if canon != nil {
 			return canon(rt)
@@ -1093,15 +1533,11 @@ func resolveHandleArg(in *Instance, resources *handleTable, canon func(uint32) u
 		var elemDesc binary.TypeDesc
 		if d.Element != nil {
 			var eerr error
-			var resolveFn abi.Resolver
-			if in != nil {
-				resolveFn = in.resolve
-			}
-			if elemDesc, eerr = resolveTypeRef(d.Element, resolveFn); eerr != nil {
+			if elemDesc, eerr = resolveTypeRef(d.Element, resolve); eerr != nil {
 				return nil, fmt.Errorf("stream arg: element type: %w", eerr)
 			}
 		}
-		shared, err := takeReadableStreamEnd(in, resources, elemDesc, h)
+		shared, err := takeReadableStreamEnd(in, resources, resolve, elemDesc, h)
 		if err != nil {
 			return nil, fmt.Errorf("stream arg: %w", err)
 		}
@@ -1115,15 +1551,11 @@ func resolveHandleArg(in *Instance, resources *handleTable, canon func(uint32) u
 		var elemDesc binary.TypeDesc
 		if d.Element != nil {
 			var eerr error
-			var resolveFn abi.Resolver
-			if in != nil {
-				resolveFn = in.resolve
-			}
-			if elemDesc, eerr = resolveTypeRef(d.Element, resolveFn); eerr != nil {
+			if elemDesc, eerr = resolveTypeRef(d.Element, resolve); eerr != nil {
 				return nil, fmt.Errorf("future arg: element type: %w", eerr)
 			}
 		}
-		shared, err := takeReadableFutureEnd(in, resources, elemDesc, h)
+		shared, err := takeReadableFutureEnd(in, resources, resolve, elemDesc, h)
 		if err != nil {
 			return nil, fmt.Errorf("future arg: %w", err)
 		}
@@ -1161,13 +1593,13 @@ func allocHandleResult(resources *handleTable, rt binary.TypeDesc, v abi.Value) 
 		if !ok {
 			return nil, fmt.Errorf("own<%d> result: expected a uint32 rep, got %T", d.ResourceType, v)
 		}
-		return resources.NewOwn(d.ResourceType, rep), nil
+		return resources.TryNewOwn(d.ResourceType, rep)
 	case binary.BorrowDesc:
 		rep, ok := v.(uint32)
 		if !ok {
 			return nil, fmt.Errorf("borrow<%d> result: expected a uint32 rep, got %T", d.ResourceType, v)
 		}
-		return resources.NewBorrow(d.ResourceType, rep), nil
+		return resources.TryNewBorrow(d.ResourceType, rep)
 
 	case binary.StreamDesc:
 		// An import's stream<T> RESULT: the host CREATED the stream (via
@@ -1185,7 +1617,7 @@ func allocHandleResult(resources *handleTable, rt binary.TypeDesc, v abi.Value) 
 		default:
 			return nil, fmt.Errorf("stream result: expected a *sharedStream (from NewStream) or *StreamReader, got %T", v)
 		}
-		return resources.addEntry(&streamEnd{side: sideReadable, state: copyIdle, shared: shared}), nil
+		return resources.addEntry(&streamEnd{side: sideReadable, state: copyIdle, shared: shared})
 
 	case binary.FutureDesc:
 		var shared *sharedFuture
@@ -1197,7 +1629,7 @@ func allocHandleResult(resources *handleTable, rt binary.TypeDesc, v abi.Value) 
 		default:
 			return nil, fmt.Errorf("future result: expected a *sharedFuture (from NewFuture) or *FutureReader, got %T", v)
 		}
-		return resources.addEntry(&futureEnd{side: sideReadable, state: copyIdle, shared: shared}), nil
+		return resources.addEntry(&futureEnd{side: sideReadable, state: copyIdle, shared: shared})
 
 	case binary.PrimitiveDesc:
 		if d.Prim != "error-context" {
@@ -1205,9 +1637,9 @@ func allocHandleResult(resources *handleTable, rt binary.TypeDesc, v abi.Value) 
 		}
 		switch ev := v.(type) {
 		case *errorContext:
-			return resources.addEntry(ev), nil
+			return resources.addEntry(ev)
 		case string:
-			return resources.addEntry(&errorContext{debugMessage: ev}), nil
+			return resources.addEntry(&errorContext{debugMessage: ev})
 		default:
 			return nil, fmt.Errorf("error-context result: expected a *errorContext or string, got %T", v)
 		}
@@ -1215,6 +1647,21 @@ func allocHandleResult(resources *handleTable, rt binary.TypeDesc, v abi.Value) 
 	default:
 		return v, nil
 	}
+}
+
+func lowerHostValue(resources *handleTable, rt binary.TypeDesc, value abi.Value, resolve abi.Resolver, nested bool) (abi.Value, error) {
+	if !nested {
+		return allocHandleResult(resources, rt, value)
+	}
+	return walkHandleValue(value, rt, resolve, func(v abi.Value, t binary.TypeDesc, _ int) (abi.Value, error) {
+		switch t.(type) {
+		case binary.OwnDesc, binary.BorrowDesc:
+			// Nested resources are explicit handles supplied by the host.
+			return v, nil
+		default:
+			return allocHandleResult(resources, t, v)
+		}
+	}, 0)
 }
 
 // lowerHostResults lowers the HostFunc's result values back into the core
@@ -1230,11 +1677,11 @@ func allocHandleResult(resources *handleTable, rt binary.TypeDesc, v abi.Value) 
 // multi-module graph may need to supply the canon's own declared realloc
 // rather than deriving one from mod).
 func lowerHostResults(ctx context.Context, fd binary.FuncDesc, resolve abi.Resolver, results []abi.Value, stack []uint64, mod api.Module, resources *handleTable, outPtrIdx int, realloc abi.Realloc) error {
-	resultCount, rt, resultUsesMem, err := buildHostResultPlan(fd, resolve)
+	resultCount, rt, resultUsesMem, nested, err := buildHostResultPlan(fd, resolve)
 	if err != nil {
 		return err
 	}
-	return lowerHostResultsPlanned(ctx, resultCount, rt, resultUsesMem, resolve, results, stack, mod, resources, outPtrIdx, realloc)
+	return lowerHostResultsPlanned(ctx, resultCount, rt, resultUsesMem, nested, resolve, results, stack, mod, resources, outPtrIdx, realloc)
 }
 
 // buildHostResultPlan precomputes the result-lower facts for fd: the declared
@@ -1242,26 +1689,23 @@ func lowerHostResults(ctx context.Context, fd binary.FuncDesc, resolve abi.Resol
 // needs linear memory. resultCount 0 or >1 is left for lowerHostResultsPlanned
 // to handle at call time, exactly as before (the >1 case is a milestone limit,
 // not a bind-time error).
-func buildHostResultPlan(fd binary.FuncDesc, resolve abi.Resolver) (resultCount int, rt binary.TypeDesc, usesMem bool, err error) {
+func buildHostResultPlan(fd binary.FuncDesc, resolve abi.Resolver) (resultCount int, rt binary.TypeDesc, usesMem, nested bool, err error) {
 	refs := funcResultTypeRefs(fd)
 	resultCount = len(refs)
 	if resultCount != 1 {
-		return resultCount, nil, false, nil
+		return resultCount, nil, false, false, nil
 	}
 	rt, err = resolveTypeRef(&refs[0], resolve)
 	if err != nil {
-		return resultCount, nil, false, fmt.Errorf("result: %w", err)
+		return resultCount, nil, false, false, fmt.Errorf("result: %w", err)
 	}
-	if typeContainsAsyncValueNested(rt, resolve, 0) {
-		return resultCount, nil, false, fmt.Errorf("result: stream/future/error-context nested inside a composite type is not supported by this milestone")
-	}
-	return resultCount, rt, usesMemory(rt, resolve), nil
+	return resultCount, rt, usesMemory(rt, resolve), typeContainsAsyncValueNested(rt, resolve, 0), nil
 }
 
 // lowerHostResultsPlanned is lowerHostResults with the result count / resolved
 // type / memory-need precomputed (see buildHostResultPlan). resolve is still
 // needed for LowerFlat/Store's composite tree-walk.
-func lowerHostResultsPlanned(ctx context.Context, resultCount int, rt binary.TypeDesc, resultUsesMem bool, resolve abi.Resolver, results []abi.Value, stack []uint64, mod api.Module, resources *handleTable, outPtrIdx int, realloc abi.Realloc) error {
+func lowerHostResultsPlanned(ctx context.Context, resultCount int, rt binary.TypeDesc, resultUsesMem, nested bool, resolve abi.Resolver, results []abi.Value, stack []uint64, mod api.Module, resources *handleTable, outPtrIdx int, realloc abi.Realloc) error {
 	if len(results) != resultCount {
 		return fmt.Errorf("returned %d result(s), but the import declares %d", len(results), resultCount)
 	}
@@ -1272,16 +1716,40 @@ func lowerHostResultsPlanned(ctx context.Context, resultCount int, rt binary.Typ
 		return fmt.Errorf("declares %d results; multiple host-func results are not supported by this milestone", resultCount)
 	}
 
-	mem, memAvailable := memoryBytesOf(mod)
-	if resultUsesMem && !memAvailable {
-		return fmt.Errorf("result requires linear memory (string/list), but the calling module has none")
+	// A result with neither arm carrying a payload returns one i32.
+	// Write that discriminant directly instead of flattening the type and
+	// allocating a temporary core value slice.
+	if desc, ok := rt.(binary.ResultDesc); ok && desc.Ok == nil && desc.Err == nil && outPtrIdx < 0 {
+		value, ok := results[0].(abi.ResultValue)
+		if !ok {
+			return fmt.Errorf("result: lower: lowerFlat result: expected ResultValue, got %T", results[0])
+		}
+		if len(stack) == 0 {
+			return fmt.Errorf("result: core stack overflow (need 1 values, have 0)")
+		}
+		stack[0] = 0
+		if value.IsErr {
+			stack[0] = 1
+		}
+		return nil
 	}
-	resultVal, err := allocHandleResult(resources, rt, results[0])
+
+	var mem []byte
+	var memAvailable bool
+	if resultUsesMem || outPtrIdx >= 0 {
+		mem, memAvailable = memoryBytesOf(mod)
+		if resultUsesMem && !memAvailable {
+			return fmt.Errorf("result requires linear memory (string/list), but the calling module has none")
+		}
+	}
+	resultVal, err := lowerHostValue(resources, rt, results[0], resolve, nested)
 	if err != nil {
 		return fmt.Errorf("result: %w", err)
 	}
-	if realloc.Call == nil {
-		realloc = reallocOf(ctx, mod)
+	if resultUsesMem && realloc.Call == nil {
+		allocator := reallocOf(ctx, mod)
+		allocator.Encoding = realloc.Encoding
+		realloc = allocator
 	}
 
 	if outPtrIdx >= 0 {

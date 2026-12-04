@@ -45,7 +45,8 @@ type Option = instance.Option
 // one loaded Component Model provider and must be closed before that runtime.
 type CompileCache = instance.CompileCache
 
-// WithCompileCache reuses cache across component instantiations.
+// WithCompileCache reuses cache across component instantiations. A Prepared
+// component always uses the cache it owns.
 func WithCompileCache(cache *CompileCache) Option { return instance.WithCompileCache(cache) }
 
 // NewCompileCache returns an empty compile cache. Close it before closing the
@@ -65,12 +66,15 @@ type AsyncHostFunc = instance.AsyncHostFunc
 // AsyncCall is the completion handle supplied to an AsyncHostFunc.
 type AsyncCall = instance.AsyncCall
 
-// WithImport registers a synchronous component import.
+// WithImport registers a synchronous component import. For a standalone
+// function, pass its import name as iface and an empty name. For a function
+// inside a nested interface, join the interface names with "#".
 func WithImport(iface, name string, fn HostFunc, params, results []TypeDesc) Option {
 	return instance.WithImport(iface, name, fn, params, results)
 }
 
-// WithAsyncImport registers an async-lowered component import.
+// WithAsyncImport registers an async-lowered component import. It uses the
+// same interface and function names as WithImport.
 func WithAsyncImport(iface, name string, fn AsyncHostFunc, params, results []TypeDesc) Option {
 	return instance.WithAsyncImport(iface, name, fn, params, results)
 }

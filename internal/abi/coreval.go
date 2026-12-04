@@ -120,3 +120,26 @@ func (cvi *CoreValueIter) Next() (CoreValue, error) {
 func (cvi *CoreValueIter) Done() bool {
 	return cvi.i == len(cvi.values)
 }
+
+// rawStackIter tags stack words as they are read by the ABI decoder. The
+// precomputed kinds are independent of the call's stack storage.
+type rawStackIter struct {
+	words []uint64
+	kinds []string
+	i     int
+}
+
+var rawStackIterPool = sync.Pool{New: func() any { return new(rawStackIter) }}
+
+func (it *rawStackIter) Next() (CoreValue, error) {
+	if it.i >= len(it.words) {
+		return CoreValue{}, fmt.Errorf("CoreValueIter: index out of range")
+	}
+	cv := CoreValue{Kind: it.kinds[it.i], Bits: it.words[it.i]}
+	it.i++
+	return cv, nil
+}
+
+func (it *rawStackIter) Done() bool {
+	return it.i == len(it.words)
+}
