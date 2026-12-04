@@ -988,14 +988,29 @@ func TestForwardImportGroupDoesNotUseCoreInstanceSlot(t *testing.T) {
 //go:embed testdata/forward-mixed-import-group.wasm
 var forwardMixedImportGroupWasm []byte
 
+//go:embed testdata/forward-mixed-import-group-portable.wasm
+var forwardMixedImportGroupPortableWasm []byte
+
 func TestForwardMixedImportGroupSharesCoreObjects(t *testing.T) {
+	checkForwardMixedImportGroup(t, forwardMixedImportGroupPortableWasm)
+}
+
+func TestForwardMixedImportGroupSharesExceptionTag(t *testing.T) {
+	if !wago.SupportedFeatures().IsEnabled(wago.CoreFeatureExceptionHandling) {
+		t.Skip("the core runtime does not support exception tags on this target")
+	}
+	checkForwardMixedImportGroup(t, forwardMixedImportGroupWasm)
+}
+
+func checkForwardMixedImportGroup(t *testing.T, wasm []byte) {
+	t.Helper()
 	ctx := context.Background()
 	rt, err := component.NewRuntimeWithLimits(ctx, component.CoreLimits{Instances: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rt.Close()
-	err = rt.WithInstance(ctx, forwardMixedImportGroupWasm, func(in *component.Instance) error {
+	err = rt.WithInstance(ctx, wasm, func(in *component.Instance) error {
 		for _, check := range []struct {
 			name string
 			want uint32
