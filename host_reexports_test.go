@@ -28,7 +28,7 @@ var loweredAsyncHostReexports []byte
 
 func TestHostInterfaceReexports(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestHostInterfaceReexports(t *testing.T) {
 func TestAsyncHostInterfaceReexports(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +182,7 @@ func TestAsyncHostInterfaceReexports(t *testing.T) {
 func TestAsyncHostInterfaceReexportsThroughComposition(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +235,7 @@ func testAsyncHostFunction(t *testing.T, register func(func(context.Context, uin
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +327,7 @@ func testAsyncHostFunction(t *testing.T, register func(func(context.Context, uin
 func TestPendingCallSeparatesInvocationAndWaitCancellation(t *testing.T) {
 	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +382,7 @@ func TestPendingCallSeparatesInvocationAndWaitCancellation(t *testing.T) {
 func TestAsyncHostCallKeepsItsOriginalScheduler(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +423,7 @@ func TestAsyncHostCallKeepsItsOriginalScheduler(t *testing.T) {
 func TestAsyncHostInterfaceReexportsLoweredBySibling(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,7 +476,7 @@ var asyncHostResourceReexports []byte
 
 func TestAsyncHostResourceReexportsDroppedBySibling(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -522,7 +522,7 @@ var hostResourceTypeArgument []byte
 
 func TestForwardedHostResourceTypeArgument(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -566,7 +566,7 @@ var guestResourceTypeArguments []byte
 
 func TestForwardedGuestResourceTypeArguments(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -599,7 +599,7 @@ var guestResourcePackage []byte
 
 func TestNestedGuestResourcePackage(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -631,7 +631,7 @@ var guestResourceAsyncRecord []byte
 
 func TestForwardedGuestResourceInAsyncRecord(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

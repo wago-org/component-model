@@ -21,7 +21,7 @@ var typedHostCharComponent []byte
 
 func TestTypedHostChar(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestTypedHostChar(t *testing.T) {
 func TestTypedHostFunctions(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestTypedHostFunctions(t *testing.T) {
 
 func TestPreparedCallWithOptions(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestPreparedCallWithOptions(t *testing.T) {
 
 func TestTypedHostRegistrationChecksDeclaredTypes(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ var typedHostAritiesComponent []byte
 func TestTypedHostFunctionArities(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

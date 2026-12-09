@@ -43,7 +43,7 @@ var nestedComponentStartWasm []byte
 
 func TestPreparedImportsMatchBinaryMetadata(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestPreparedImportsMatchBinaryMetadata(t *testing.T) {
 
 func TestPreparedImportMembers(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestPreparedImportMembers(t *testing.T) {
 
 func TestPreparedExportsMatchBinaryMetadata(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ var componentStartWasm []byte
 
 func TestComponentStartRunsForEveryPreparedInstance(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestComponentStartKeepsInstantiationOrder(t *testing.T) {
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			ctx := context.Background()
-			rt, err := component.NewRuntime(ctx)
+			rt, err := newComponentRuntime(t, ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -208,7 +208,7 @@ func TestComponentStartKeepsInstantiationOrder(t *testing.T) {
 
 func TestComponentStartTrapSkipsLaterInstantiations(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +240,7 @@ var nestedStartValueWasm []byte
 
 func TestComponentStartExportsValue(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +262,7 @@ func TestComponentStartExportsValue(t *testing.T) {
 
 func TestComponentStartPassesValueToNestedInstance(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +303,7 @@ func TestComponentStartConsumesAliasedValue(t *testing.T) {
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			ctx := context.Background()
-			rt, err := component.NewRuntime(ctx)
+			rt, err := newComponentRuntime(t, ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -331,7 +331,7 @@ func TestComponentStartConsumesAliasedValue(t *testing.T) {
 
 func TestNestedComponentStartCannotBeSkipped(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +348,7 @@ func TestNestedComponentStartCannotBeSkipped(t *testing.T) {
 
 func TestInlineInstanceReexportsChildFunction(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +386,7 @@ func TestInlineInstanceReexportsChildFunction(t *testing.T) {
 
 func TestEmbeddedRuntimePassesMapEntriesInOrder(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +416,7 @@ func TestEmbeddedRuntimePassesMapEntriesInOrder(t *testing.T) {
 
 func TestEmbeddedRuntimePassesFixedLengthListInline(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -798,7 +798,7 @@ func TestManifestMetadataMatchesProviderDefinition(t *testing.T) {
 
 func TestEmbeddedRuntimeCallsComponent(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -816,7 +816,7 @@ func TestEmbeddedRuntimeCallsComponent(t *testing.T) {
 
 func TestPreparedComponentCallsCopiedBinary(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -854,12 +854,12 @@ func TestPreparedComponentCallsCopiedBinary(t *testing.T) {
 
 func TestEmbeddedRuntimeRejectsForeignCompiledCacheEntries(t *testing.T) {
 	ctx := context.Background()
-	first, err := component.NewRuntime(ctx)
+	first, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer first.Close()
-	second, err := component.NewRuntime(ctx)
+	second, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -878,7 +878,7 @@ func TestEmbeddedRuntimeRejectsForeignCompiledCacheEntries(t *testing.T) {
 
 func TestEmbeddedRuntimeInstantiatesDeepComponent(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -951,7 +951,7 @@ func TestGraphCompilesAndClosesEachCoreModuleOnce(t *testing.T) {
 
 func TestEmbeddedRuntimeAppliesCoreMemoryLimit(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx, component.WithMaxMemory(1))
+	rt, err := newComponentRuntime(t, ctx, component.WithMaxMemory(1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -970,7 +970,7 @@ var forwardImportGroupWasm []byte
 
 func TestForwardImportGroupDoesNotUseCoreInstanceSlot(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx, component.WithMaxInstances(2))
+	rt, err := newComponentRuntime(t, ctx, component.WithMaxInstances(2))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1010,7 +1010,7 @@ func TestForwardMixedImportGroupSharesExceptionTag(t *testing.T) {
 func checkForwardMixedImportGroup(t *testing.T, wasm []byte) {
 	t.Helper()
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx, component.WithMaxInstances(2))
+	rt, err := newComponentRuntime(t, ctx, component.WithMaxInstances(2))
 	if err != nil {
 		t.Fatal(err)
 	}

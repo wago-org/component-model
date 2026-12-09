@@ -15,7 +15,7 @@ var guestNestedAsyncResult []byte
 
 func TestGuestReturnsNestedStream(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ var guestForwardedStreamResult []byte
 
 func TestGuestForwardsNestedStreamResult(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

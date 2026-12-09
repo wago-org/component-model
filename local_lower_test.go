@@ -23,7 +23,7 @@ func TestLoweringLocalLiftTrapsOnCall(t *testing.T) {
 	}{{"sync", localLower}, {"async export alias", localLowerAsync}} {
 		t.Run(fixture.name, func(t *testing.T) {
 			ctx := context.Background()
-			rt, err := component.NewRuntime(ctx)
+			rt, err := newComponentRuntime(t, ctx)
 			if err != nil {
 				t.Fatal(err)
 			}

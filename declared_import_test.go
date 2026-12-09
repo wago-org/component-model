@@ -39,7 +39,7 @@ func TestDeclaredHostImportPreservesOuterTypeVisibility(t *testing.T) {
 
 func TestDeclaredHostImportResolvesOuterComposite(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestDeclaredHostImportResolvesOuterComposite(t *testing.T) {
 
 func TestPreparedComponentKeepsOwnedCompileCache(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestDeclaredHostImportUsesNestedCapturedResource(t *testing.T) {
 
 func TestNestedResourceAliasRejectsDifferentTag(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestDeclaredHostImportUsesEnclosingInterfaceResource(t *testing.T) {
 func checkDeclaredHostResource(t *testing.T, wasm []byte, store, ops string) {
 	t.Helper()
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -13,7 +13,7 @@ import (
 
 func TestSimpleFuncWithoutContextOrError(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestSimpleFuncWithoutContextOrError(t *testing.T) {
 
 func TestStrictHostImportsEnabledByDefault(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestStrictHostImportsEnabledByDefault(t *testing.T) {
 
 func TestFuncRejectsInvalidSignaturesWithoutPanicking(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestFuncRejectsInvalidSignaturesWithoutPanicking(t *testing.T) {
 
 func TestMaxHandlesAndNilSafety(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

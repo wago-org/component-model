@@ -2,15 +2,15 @@ package component
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/wago-org/wago"
 	"github.com/wago-org/wago/plugin"
 )
 
-// Runtime embeds the Component Model in a Go application. It owns a Wago
-// runtime with the Component Model provider loaded. Close it when finished.
+// Runtime embeds the Component Model on top of a caller-owned Wago runtime.
+// The caller is responsible for configuring and closing the underlying
+// *wago.Runtime.
 type Runtime struct {
 	runtime *wago.Runtime
 	service *plugin.Ref[Service]
@@ -22,7 +22,6 @@ type RuntimeOption func(*runtimeConfig)
 type runtimeConfig struct {
 	maxInstances   uint32
 	maxMemoryBytes uint64
-	wagoOptions    []wago.RuntimeOption
 }
 
 // WithMaxInstances caps the number of live core instances across the Runtime.
@@ -35,12 +34,6 @@ func WithMaxInstances(n uint32) RuntimeOption {
 // across live core instances on the Runtime. Zero uses the provider default (20 GiB).
 func WithMaxMemory(bytes uint64) RuntimeOption {
 	return func(c *runtimeConfig) { c.maxMemoryBytes = bytes }
-}
-
-// WithWagoOptions forwards low-level Wago runtime options (for example
-// wago.WithFunctionWorkers).
-func WithWagoOptions(opts ...wago.RuntimeOption) RuntimeOption {
-	return func(c *runtimeConfig) { c.wagoOptions = append(c.wagoOptions, opts...) }
 }
 
 const embedderID = PluginID + "/embedder"
@@ -56,14 +49,18 @@ func (e embedder) Register(reg *wago.Registrar) error {
 	return nil
 }
 
-// NewRuntime starts an embedded Component Model runtime.
+// NewRuntime loads the Component Model provider onto a caller-owned
+// *wago.Runtime. The caller configures and closes wagoRT directly.
 // Applications using a reviewed plugin graph can consume Contract directly.
-func NewRuntime(ctx context.Context, opts ...RuntimeOption) (*Runtime, error) {
+func NewRuntime(ctx context.Context, wagoRT *wago.Runtime, opts ...RuntimeOption) (*Runtime, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("component: nil context")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if wagoRT == nil {
+		return nil, fmt.Errorf("component: nil wago runtime")
 	}
 
 	var cfg runtimeConfig
@@ -116,21 +113,33 @@ func NewRuntime(ctx context.Context, opts ...RuntimeOption) (*Runtime, error) {
 		ID: Contract.ID(), Major: Contract.Major(), Providers: []string{PluginID},
 	}}
 
-	rt := &Runtime{runtime: wago.NewRuntime(cfg.wagoOptions...)}
+	rt := &Runtime{runtime: wagoRT}
 	consumer.New = func() wago.Plugin { return embedder{rt} }
 	set := wago.PluginSet{Providers: []wago.PluginProvider{provider, consumer}, Selections: selections}
-	if err := rt.runtime.LoadPlugins(ctx, set); err != nil {
-		return nil, errors.Join(err, rt.Close())
+	if err := wagoRT.LoadPlugins(ctx, set); err != nil {
+		return nil, err
 	}
 	return rt, nil
 }
 
-// Close shuts down the runtime and releases its resources.
-func (r *Runtime) Close() error {
-	if r == nil || r.runtime == nil {
+// Wago returns the underlying *wago.Runtime supplied to NewRuntime.
+func (r *Runtime) Wago() *wago.Runtime {
+	if r == nil {
 		return nil
 	}
-	return r.runtime.Close()
+	return r.runtime
+}
+
+// Close detaches this handle from the underlying *wago.Runtime without closing
+// it. The caller remains responsible for closing the *wago.Runtime passed to
+// NewRuntime.
+func (r *Runtime) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.service = nil
+	r.runtime = nil
+	return nil
 }
 
 // WithInstance instantiates wasm, calls fn, and closes the instance before
