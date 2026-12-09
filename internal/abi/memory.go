@@ -102,7 +102,8 @@ func Load(mem []byte, ptr uint32, t bintype.TypeDesc, resolve Resolver) (Value, 
 }
 
 func (encoding StringEncoding) Load(mem []byte, ptr uint32, t bintype.TypeDesc, resolve Resolver) (Value, error) {
-	return memoryLoader{StringEncoding: encoding}.load(mem, ptr, t, resolve)
+	budget := NewTransferLoadBudget()
+	return memoryLoader{StringEncoding: encoding, budget: &budget}.load(mem, ptr, t, resolve)
 }
 
 // LoadBudget bounds the materialized host values in a single guest transfer.
@@ -128,9 +129,16 @@ func (b *LoadBudget) reserve(bytes uint64) error {
 
 // ReserveValues accounts for space used by a collection of boxed ABI values.
 func (b *LoadBudget) ReserveValues(count uint64) error {
+	if b == nil {
+		return nil
+	}
 	// A boxed value occupies up to two machine words in the slice and can
 	// retain a separate scalar, string header, or collection header.
-	return b.reserve(count * 40)
+	const bytesPerValue = 40
+	if count > math.MaxUint64/bytesPerValue {
+		return fmt.Errorf("canonical ABI copy budget exhausted")
+	}
+	return b.reserve(count * bytesPerValue)
 }
 
 func (b *LoadBudget) Load(encoding StringEncoding, mem []byte, ptr uint32, t bintype.TypeDesc, resolve Resolver) (Value, error) {
@@ -146,7 +154,8 @@ type memoryLoader struct {
 // LoadArgumentTuple lifts a spilled host argument tuple. With byteLists, its
 // direct list<u8> fields are owned byte slices instead of boxed element slices.
 func (encoding StringEncoding) LoadArgumentTuple(mem []byte, ptr uint32, t bintype.TupleDesc, resolve Resolver, byteLists bool) (Value, error) {
-	return memoryLoader{StringEncoding: encoding, byteListTuple: byteLists}.load(mem, ptr, t, resolve)
+	budget := NewTransferLoadBudget()
+	return memoryLoader{StringEncoding: encoding, budget: &budget, byteListTuple: byteLists}.load(mem, ptr, t, resolve)
 }
 
 // IsByteList reports whether t is the canonical variable-length list<u8>.
@@ -440,7 +449,7 @@ func (encoding memoryLoader) loadList(mem []byte, ptr uint32, elemType bintype.T
 	// For now, assuming 32-bit pointers (4 bytes each)
 	ptrSize := uint32(4)
 
-	listPtr, err := loadInt(mem, ptr, ptrSize, false)
+	listPtr, err := readU32LE(mem, ptr)
 	if err != nil {
 		return nil, err
 	}
@@ -448,12 +457,12 @@ func (encoding memoryLoader) loadList(mem []byte, ptr uint32, elemType bintype.T
 	if err != nil {
 		return nil, fmt.Errorf("loadList: %w", err)
 	}
-	listLen, err := loadInt(mem, lenPtr, ptrSize, false)
+	listLen, err := readU32LE(mem, lenPtr)
 	if err != nil {
 		return nil, err
 	}
 
-	return encoding.loadListFromRange(mem, listPtr.(uint32), listLen.(uint32), elemType, resolve)
+	return encoding.loadListFromRange(mem, listPtr, listLen, elemType, resolve)
 }
 
 // loadListFromRange reads `length` elements of elemType starting at ptr.
@@ -463,12 +472,12 @@ func (encoding memoryLoader) loadList(mem []byte, ptr uint32, elemType bintype.T
 // packed together in memory) can reuse the exact same element-loading loop
 // instead of a second implementation.
 func (encoding memoryLoader) loadListFromRange(mem []byte, ptr, length uint32, elemType bintype.TypeDesc, resolve Resolver) ([]Value, error) {
-	elemSize, err := Size(elemType, resolve)
+	elemSize, err := sizeUnchecked(elemType, resolve)
 	if err != nil {
 		return nil, err
 	}
 
-	elemAlign, err := Alignment(elemType, resolve)
+	elemAlign, err := alignmentUnchecked(elemType, resolve)
 	if err != nil {
 		return nil, err
 	}
@@ -524,7 +533,7 @@ func (encoding memoryLoader) loadRecord(mem []byte, ptr uint32, desc bintype.Rec
 			return nil, fmt.Errorf("loadRecord: field %s: %w", field.Name, err)
 		}
 
-		fieldAlign, err := Alignment(fieldType, resolve)
+		fieldAlign, err := alignmentUnchecked(fieldType, resolve)
 		if err != nil {
 			return nil, err
 		}
@@ -539,7 +548,7 @@ func (encoding memoryLoader) loadRecord(mem []byte, ptr uint32, desc bintype.Rec
 		}
 		result[i] = v
 
-		fieldSize, err := Size(fieldType, resolve)
+		fieldSize, err := sizeUnchecked(fieldType, resolve)
 		if err != nil {
 			return nil, err
 		}
@@ -1143,7 +1152,7 @@ func allocStoreList(mem []byte, list []Value, elemType bintype.TypeDesc, resolve
 	if err != nil {
 		return 0, 0, fmt.Errorf("realloc failed: %w", err)
 	}
-	if newPtr%elemAlign != 0 {
+	if elemAlign != 0 && newPtr%elemAlign != 0 {
 		return 0, 0, fmt.Errorf("realloc return: %s pointer %d not aligned to %d", elemType.Kind(), newPtr, elemAlign)
 	}
 

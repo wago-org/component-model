@@ -249,13 +249,18 @@ func resourceDtor(resolve func() api.Function) func(context.Context, uint32) err
 }
 
 // newHandleTable returns an empty handleTable, ready to allocate handles
-// starting at 1.
+// starting at 1, bounded by a conservative default handle limit.
 func newHandleTable() *handleTable {
-	return &handleTable{limit: maxHandleTableEntries}
+	return &handleTable{limit: defaultHandleTableLimit}
 }
 
-// Canonical ABI async results reserve four bits for their subtask state.
-const maxHandleTableEntries = 1<<28 - 1
+const (
+	// defaultHandleTableLimit prevents unbounded handle-table heap growth from
+	// untrusted guests while giving normal components ample headroom.
+	defaultHandleTableLimit = 4096
+	// Canonical ABI async results reserve four bits for their subtask state.
+	maxHandleTableEntries = 1<<28 - 1
+)
 
 var (
 	errHandleTableClosed = errors.New("component: handle table is closed")
@@ -331,21 +336,31 @@ func (t *handleTable) close(ctx context.Context) error {
 	entries := t.entries
 	t.entries = nil
 	t.free = nil
-	t.mu.Unlock()
-
-	var firstErr error
+	var pending []struct {
+		dtor func(context.Context, uint32) error
+		rep  uint32
+	}
 	for _, raw := range entries {
 		e, ok := raw.(*resourceEntry)
 		if !ok || !e.own || !t.hostDtors[e.typeIdx] {
 			continue
 		}
-		if dtor := t.dtorFor(e.typeIdx); dtor != nil {
-			if err := dtor(ctx, e.rep); err != nil && firstErr == nil {
-				firstErr = err
-			}
+		if dtor := t.dtors[e.typeIdx]; dtor != nil {
+			pending = append(pending, struct {
+				dtor func(context.Context, uint32) error
+				rep  uint32
+			}{dtor: dtor, rep: e.rep})
 		}
 	}
-	return firstErr
+	t.mu.Unlock()
+
+	var closeErr error
+	for _, item := range pending {
+		if err := item.dtor(ctx, item.rep); err != nil {
+			closeErr = errors.Join(closeErr, err)
+		}
+	}
+	return closeErr
 }
 
 // entryAt returns the raw table entry at handle h, regardless of kind, or
@@ -604,10 +619,9 @@ func (t *handleTable) DropOwned(h uint32) (rep uint32, err error) {
 	return e.rep, nil
 }
 
-// dropOwnedWithDtor validates an owning handle, runs the destructor selected by
-// the handle's actual resource identity, and only then consumes the handle.
-// A destructor failure leaves the handle live so the caller never loses the
-// only reference to a resource that failed to clean up.
+// dropOwnedWithDtor validates and removes an owning handle atomically under
+// t.mu before invoking its destructor, preventing re-entrant or concurrent
+// double-drop of the same handle.
 func (t *handleTable) dropOwnedWithDtor(ctx context.Context, h uint32) (typeIdx, rep uint32, guestDtor bool, err error) {
 	t.mu.Lock()
 	raw, ok := t.entryAt(h)
@@ -631,20 +645,27 @@ func (t *handleTable) dropOwnedWithDtor(ctx context.Context, h uint32) (typeIdx,
 	typeIdx, rep = e.typeIdx, e.rep
 	dtor := t.dtors[typeIdx]
 	guestDtor = dtor != nil && !t.hostDtors[typeIdx]
+	// Clear the slot without recycling the handle index while dtor runs so
+	// neither re-entrant guest code nor concurrent Close can double-drop rep.
+	t.entries[h-1] = nil
 	t.mu.Unlock()
 
 	if dtor != nil {
 		if err := dtor(ctx, rep); err != nil {
+			t.mu.Lock()
+			if !t.closed && int(h-1) < len(t.entries) && t.entries[h-1] == nil {
+				t.entries[h-1] = e
+			}
+			t.mu.Unlock()
 			return typeIdx, rep, guestDtor, err
 		}
 	}
 
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	if current, ok := t.entryAt(h); !ok || current != raw {
-		return typeIdx, rep, guestDtor, fmt.Errorf("handle %d changed while its destructor was running", h)
+	if !t.closed && int(h-1) < len(t.entries) && t.entries[h-1] == nil {
+		t.free = append(t.free, h)
 	}
-	t.removeEntryLocked(h)
+	t.mu.Unlock()
 	return typeIdx, rep, guestDtor, nil
 }
 

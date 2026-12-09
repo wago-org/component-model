@@ -16,6 +16,33 @@ type Runtime struct {
 	service *plugin.Ref[Service]
 }
 
+// RuntimeOption configures an embedded Component Model Runtime.
+type RuntimeOption func(*runtimeConfig)
+
+type runtimeConfig struct {
+	maxInstances   uint32
+	maxMemoryBytes uint64
+	wagoOptions    []wago.RuntimeOption
+}
+
+// WithMaxInstances caps the number of live core instances across the Runtime.
+// Zero uses the provider default (64 instances).
+func WithMaxInstances(n uint32) RuntimeOption {
+	return func(c *runtimeConfig) { c.maxInstances = n }
+}
+
+// WithMaxMemory caps the combined declared maximum linear memory in bytes
+// across live core instances on the Runtime. Zero uses the provider default (20 GiB).
+func WithMaxMemory(bytes uint64) RuntimeOption {
+	return func(c *runtimeConfig) { c.maxMemoryBytes = bytes }
+}
+
+// WithWagoOptions forwards low-level Wago runtime options (for example
+// wago.WithFunctionWorkers).
+func WithWagoOptions(opts ...wago.RuntimeOption) RuntimeOption {
+	return func(c *runtimeConfig) { c.wagoOptions = append(c.wagoOptions, opts...) }
+}
+
 const embedderID = PluginID + "/embedder"
 
 type embedder struct{ runtime *Runtime }
@@ -29,28 +56,21 @@ func (e embedder) Register(reg *wago.Registrar) error {
 	return nil
 }
 
-// NewRuntime starts a Component Model runtime with the supplied Wago options.
+// NewRuntime starts an embedded Component Model runtime.
 // Applications using a reviewed plugin graph can consume Contract directly.
-func NewRuntime(ctx context.Context, opts ...wago.RuntimeOption) (*Runtime, error) {
-	return NewRuntimeWithLimits(ctx, CoreLimits{}, opts...)
-}
-
-// CoreLimits caps the number of live core instances and their combined
-// declared maximum linear memory across an embedded Runtime. A zero field
-// uses the provider default (64 instances and 20 GiB).
-type CoreLimits struct {
-	Instances   uint32
-	MemoryBytes uint64
-}
-
-// NewRuntimeWithLimits starts an embedded Component Model runtime using
-// explicit core instance and memory limits.
-func NewRuntimeWithLimits(ctx context.Context, limits CoreLimits, opts ...wago.RuntimeOption) (*Runtime, error) {
+func NewRuntime(ctx context.Context, opts ...RuntimeOption) (*Runtime, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("component: nil context")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+
+	var cfg runtimeConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
 
 	provider := Provider()
@@ -59,11 +79,11 @@ func NewRuntimeWithLimits(ctx context.Context, limits CoreLimits, opts ...wago.R
 		if request.Name != wago.AuthorityCoreInstanceInstantiate {
 			continue
 		}
-		if limits.Instances != 0 {
-			request.Scope.MaxInstances = limits.Instances
+		if cfg.maxInstances != 0 {
+			request.Scope.MaxInstances = cfg.maxInstances
 		}
-		if limits.MemoryBytes != 0 {
-			request.Scope.MaxMemoryBytes = limits.MemoryBytes
+		if cfg.maxMemoryBytes != 0 {
+			request.Scope.MaxMemoryBytes = cfg.maxMemoryBytes
 		}
 		break
 	}
@@ -96,7 +116,7 @@ func NewRuntimeWithLimits(ctx context.Context, limits CoreLimits, opts ...wago.R
 		ID: Contract.ID(), Major: Contract.Major(), Providers: []string{PluginID},
 	}}
 
-	rt := &Runtime{runtime: wago.NewRuntime(opts...)}
+	rt := &Runtime{runtime: wago.NewRuntime(cfg.wagoOptions...)}
 	consumer.New = func() wago.Plugin { return embedder{rt} }
 	set := wago.PluginSet{Providers: []wago.PluginProvider{provider, consumer}, Selections: selections}
 	if err := rt.runtime.LoadPlugins(ctx, set); err != nil {
@@ -106,22 +126,30 @@ func NewRuntimeWithLimits(ctx context.Context, limits CoreLimits, opts ...wago.R
 }
 
 // Close shuts down the runtime and releases its resources.
-func (r *Runtime) Close() error { return r.runtime.Close() }
+func (r *Runtime) Close() error {
+	if r == nil || r.runtime == nil {
+		return nil
+	}
+	return r.runtime.Close()
+}
 
 // WithInstance instantiates wasm, calls fn, and closes the instance before
-// returning. The instance is available for calls during fn.
+// returning. The instance is valid for the duration of fn.
 func (r *Runtime) WithInstance(ctx context.Context, wasm []byte, fn func(*Instance) error, opts ...Option) error {
+	if r == nil || r.service == nil {
+		return fmt.Errorf("component: nil runtime")
+	}
 	return r.service.With(func(service Service) error {
 		return service.WithInstance(ctx, wasm, fn, opts...)
 	})
 }
 
-// Call instantiates a component and invokes one synchronous or asynchronous
-// export. Use "interface#member" for an interface function. Use WithInstance
-// for multiple calls, custom imports, or results that contain resources.
+// Call instantiates wasm and invokes one synchronous or asynchronous export.
+// Use "interface#member" for an interface function. Use Compile for repeated
+// calls, or WithInstance for multiple calls on the same instance.
 func (r *Runtime) Call(ctx context.Context, wasm []byte, export string, args ...Value) (values []Value, err error) {
 	err = r.WithInstance(ctx, wasm, func(in *Instance) error {
-		values, err = in.Invoke(ctx, export, args...)
+		values, err = in.Call(ctx, export, args...)
 		return err
 	})
 	return values, err

@@ -32,7 +32,7 @@ func TestGraphInitializationFailureClosesHostResources(t *testing.T) {
 			var dropped []uint32
 			opts := []component.Option{
 				component.WithResourceTag(iface, "resource", tag),
-				component.WithImport(iface, "acquire", func(context.Context, []component.Value) ([]component.Value, error) {
+				component.WithHostFunc(iface, "acquire", func(context.Context, []component.Value) ([]component.Value, error) {
 					file, err := os.CreateTemp(root, "resource-")
 					if err != nil {
 						return nil, err
@@ -40,8 +40,8 @@ func TestGraphInitializationFailureClosesHostResources(t *testing.T) {
 					files = append(files, file)
 					t.Cleanup(func() { _ = file.Close() })
 					return []component.Value{uint32(len(files))}, nil
-				}, nil, []component.TypeDesc{component.OwnDesc{ResourceType: tag}}),
-				component.WithImport(iface, "fail", func(context.Context, []component.Value) ([]component.Value, error) { return nil, setupErr }, nil, nil),
+				}),
+				component.WithHostFunc(iface, "fail", func(context.Context, []component.Value) ([]component.Value, error) { return nil, setupErr }),
 				component.WithHostResourceDtor(tag, func(ctx context.Context, rep uint32) error {
 					if ctx.Err() != nil {
 						t.Errorf("resource cleanup context canceled: %v", ctx.Err())

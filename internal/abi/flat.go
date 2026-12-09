@@ -856,7 +856,11 @@ func (encoding StringEncoding) liftFlatList(vi valueIter, elemType binary.TypeDe
 	if err != nil {
 		return nil, err
 	}
-	list, err := (memoryLoader{StringEncoding: encoding}).loadListFromRange(mem, ptrCV.AsI32(), lenCV.AsI32(), elemType, resolve)
+	if err := validateLayoutType(elemType, resolve); err != nil {
+		return nil, fmt.Errorf("liftFlatList: %w", err)
+	}
+	budget := NewTransferLoadBudget()
+	list, err := (memoryLoader{StringEncoding: encoding, budget: &budget}).loadListFromRange(mem, ptrCV.AsI32(), lenCV.AsI32(), elemType, resolve)
 	if err != nil {
 		return nil, fmt.Errorf("liftFlatList: %w", err)
 	}

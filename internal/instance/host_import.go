@@ -44,6 +44,8 @@ type config struct {
 	orderedInstantiation bool
 	strictHostImports    bool
 	byteListArguments    bool
+	maxHandlesSet        bool
+	maxHandles           uint32
 	// registrationErr records the first invalid or duplicate host registration.
 	registrationErr error
 
@@ -333,9 +335,11 @@ type guestAsyncTarget struct {
 }
 
 func newConfig(opts []Option) *config {
-	c := &config{}
+	c := &config{strictHostImports: true}
 	for _, o := range opts {
-		o(c)
+		if o != nil {
+			o(c)
+		}
 	}
 	return c
 }
@@ -410,6 +414,9 @@ func (c *config) registerImport(iface, name string, hi *hostImport) {
 }
 
 func WithByteListArguments(option Option) Option {
+	if option == nil {
+		return nil
+	}
 	return func(c *config) {
 		previous := c.byteListArguments
 		c.byteListArguments = true
@@ -473,12 +480,18 @@ func WithPreparedCompileCache(cache *CompileCache) Option {
 // is how it gets one. Used by wasi.go's filesystem host funcs; ordinary
 // WithImport-registered funcs never need it.
 func withResourcesHook(hook func(*handleTable)) Option {
+	if hook == nil {
+		return nil
+	}
 	return func(c *config) {
 		c.resourceHooks = append(c.resourceHooks, hook)
 	}
 }
 
 func configureHostResources(cfg *config, resources *handleTable) {
+	if cfg.maxHandlesSet {
+		_ = resources.SetLimit(cfg.maxHandles)
+	}
 	for tag, fn := range cfg.hostResDtors {
 		resources.registerHostDtor(tag, fn)
 	}
@@ -491,7 +504,9 @@ func configureHostResources(cfg *config, resources *handleTable) {
 // harness's handle table before a host function can use it.
 func runResourceHooks(cfg *config, resources *handleTable) {
 	for _, hook := range cfg.resourceHooks {
-		hook(resources)
+		if hook != nil {
+			hook(resources)
+		}
 	}
 }
 

@@ -71,10 +71,10 @@ func TestWithCoreModuleValidatesDirectModule(t *testing.T) {
 	entered := false
 	invoke := func(in *component.Instance) error {
 		entered = true
-		_, err := in.Invoke(ctx, "run")
+		_, err := in.Call(ctx, "run")
 		return err
 	}
-	if err := runtime.WithInstance(ctx, directCoreModuleComponent, invoke); err == nil || !strings.Contains(err.Error(), `no host core module registered for "body"`) || entered {
+	if err := runtime.WithInstance(ctx, directCoreModuleComponent, invoke); err == nil || !strings.Contains(err.Error(), `"body"`) || entered {
 		t.Fatalf("missing module error = %v, entered = %t", err, entered)
 	}
 	wrong := component.WithCoreModule("body", "", coreModuleExportingGlobal)
@@ -140,7 +140,7 @@ func TestCoreModuleFromComponentArgument(t *testing.T) {
 	var result []component.Value
 	err = runtime.WithInstance(ctx, componentArgumentCoreModule, func(in *component.Instance) error {
 		var err error
-		result, err = in.Invoke(ctx, "answer")
+		result, err = in.Call(ctx, "answer")
 		return err
 	})
 	if err != nil {

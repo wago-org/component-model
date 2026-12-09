@@ -166,8 +166,14 @@ func (in *Instance) InvokeWithResult(ctx context.Context, export string, consume
 }
 
 func (in *Instance) callAsync(ctx context.Context, export string, consume func(HostCall, []abi.Value, func(error)), args ...abi.Value) (*PendingCall, error) {
+	if in == nil {
+		return nil, fmt.Errorf("component/instance: nil instance")
+	}
 	if ctx == nil {
 		return nil, fmt.Errorf("component/instance: CallAsync requires a context")
+	}
+	if in.closed.Load() {
+		return nil, fmt.Errorf("component/instance: instance is closed")
 	}
 	be, ok := in.exports[export]
 	if !ok {
@@ -186,6 +192,9 @@ func (in *Instance) callBoundAsync(ctx context.Context, be *boundExport, export 
 	}
 	if be.home != nil {
 		in = be.home
+	}
+	if in.closed.Load() {
+		return nil, fmt.Errorf("component/instance: instance is closed")
 	}
 	if !hostAsync && (be.coreFn == nil || be.asyncCallback && be.callbackFn == nil) {
 		return nil, fmt.Errorf("component/instance: CallAsync %q: missing core function", export)

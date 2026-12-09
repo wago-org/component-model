@@ -19,7 +19,7 @@ func TestTakeGuestStreamAndFuture(t *testing.T) {
 	}
 	defer rt.Close()
 	err = rt.WithInstance(ctx, guestAsyncResultHandles, func(in *component.Instance) error {
-		out, err := in.Invoke(ctx, "open-stream")
+		out, err := in.Call(ctx, "open-stream")
 		if err != nil {
 			return err
 		}
@@ -47,7 +47,7 @@ func TestTakeGuestStreamAndFuture(t *testing.T) {
 		}
 		stream.Close()
 
-		out, err = in.Invoke(ctx, "open-future")
+		out, err = in.Call(ctx, "open-future")
 		if err != nil {
 			return err
 		}
@@ -66,7 +66,7 @@ func TestTakeGuestStreamAndFuture(t *testing.T) {
 				t.Errorf("future returned %v, %v, want completed with 42", result, value)
 			}
 		})
-		if _, err := in.Invoke(ctx, "resolve-future"); err != nil {
+		if _, err := in.Call(ctx, "resolve-future"); err != nil {
 			future.Cancel()
 			future.Close()
 			return err

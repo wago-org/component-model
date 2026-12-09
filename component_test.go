@@ -48,13 +48,13 @@ func TestPreparedImportsMatchBinaryMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
-	prepared, err := rt.Prepare(ctx, declaredHostEnclosingResource)
+	prepared, err := rt.Compile(ctx, declaredHostEnclosingResource)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer prepared.Close()
 	want := []component.Import{{Name: "host", Kind: component.ImportInstance, Implements: "example:host/outer@1.0.0"}}
-	standalone, err := component.Imports(declaredHostEnclosingResource)
+	standalone, err := component.InspectImports(declaredHostEnclosingResource)
 	if err != nil || !reflect.DeepEqual(standalone, want) {
 		t.Fatalf("binary imports = (%v, %v), want %v", standalone, err, want)
 	}
@@ -75,7 +75,7 @@ func TestPreparedImportMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
-	prepared, err := rt.Prepare(ctx, declaredHostNestedResource)
+	prepared, err := rt.Compile(ctx, declaredHostNestedResource)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestPreparedExportsMatchBinaryMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
-	prepared, err := rt.Prepare(ctx, inlineChildExportsWasm)
+	prepared, err := rt.Compile(ctx, inlineChildExportsWasm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,12 +112,12 @@ func TestPreparedExportsMatchBinaryMetadata(t *testing.T) {
 	if err != nil || len(wantNames) == 0 {
 		t.Fatalf("reading fixture export names = %v, %v", wantNames, err)
 	}
-	names := prepared.ExportNames()
+	names := prepared.Exports()
 	if !reflect.DeepEqual(names, wantNames) {
 		t.Fatalf("prepared export names = %v, want %v", names, wantNames)
 	}
 	names[0] = "changed"
-	if again := prepared.ExportNames(); !reflect.DeepEqual(again, wantNames) {
+	if again := prepared.Exports(); !reflect.DeepEqual(again, wantNames) {
 		t.Fatalf("mutating the returned slice changed the prepared names: %v", again)
 	}
 	want, err := component.InterfaceExports(inlineChildExportsWasm)
@@ -144,14 +144,14 @@ func TestComponentStartRunsForEveryPreparedInstance(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
-	prepared, err := rt.Prepare(ctx, componentStartWasm)
+	prepared, err := rt.Compile(ctx, componentStartWasm)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer prepared.Close()
 	for i := 0; i < 2; i++ {
 		err = prepared.WithInstance(ctx, func(in *component.Instance) error {
-			results, err := in.Invoke(ctx, "phase")
+			results, err := in.Call(ctx, "phase")
 			if err != nil {
 				return err
 			}
@@ -189,7 +189,7 @@ func TestComponentStartKeepsInstantiationOrder(t *testing.T) {
 			}
 			defer rt.Close()
 			var phases []uint32
-			mark := component.WithHostProcedure("mark", "", func(_ context.Context, phase uint32) error {
+			mark := component.WithHostFunc("mark", "", func(_ context.Context, phase uint32) error {
 				phases = append(phases, phase)
 				return nil
 			})
@@ -215,7 +215,7 @@ func TestComponentStartTrapSkipsLaterInstantiations(t *testing.T) {
 	defer rt.Close()
 	var phases []uint32
 	trap := errors.New("startup failed")
-	mark := component.WithHostProcedure("mark", "", func(_ context.Context, phase uint32) error {
+	mark := component.WithHostFunc("mark", "", func(_ context.Context, phase uint32) error {
 		phases = append(phases, phase)
 		if phase == 2 {
 			return trap
@@ -245,7 +245,7 @@ func TestComponentStartExportsValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
-	step := component.WithHostFunction("step", "", func(_ context.Context, value uint32) (uint32, error) {
+	step := component.WithHostFunc("step", "", func(_ context.Context, value uint32) (uint32, error) {
 		return value + 1, nil
 	})
 	err = rt.WithInstance(ctx, componentStartValueWasm, func(in *component.Instance) error {
@@ -267,11 +267,11 @@ func TestComponentStartPassesValueToNestedInstance(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
-	transform := component.WithHostFunction("transform", "", func(_ context.Context, value string) (string, error) {
+	transform := component.WithHostFunc("transform", "", func(_ context.Context, value string) (string, error) {
 		return value + " world", nil
 	})
 	var observed string
-	observe := component.WithHostProcedure("observe", "", func(_ context.Context, value string) error {
+	observe := component.WithHostFunc("observe", "", func(_ context.Context, value string) error {
 		observed = value
 		return nil
 	})
@@ -309,11 +309,11 @@ func TestComponentStartConsumesAliasedValue(t *testing.T) {
 			}
 			defer rt.Close()
 			var observed uint32
-			observe := component.WithHostProcedure("observe", "", func(_ context.Context, value uint32) error {
+			observe := component.WithHostFunc("observe", "", func(_ context.Context, value uint32) error {
 				observed = value
 				return nil
 			})
-			increment := component.WithHostFunction("increment", "", func(_ context.Context, value uint32) (uint32, error) {
+			increment := component.WithHostFunc("increment", "", func(_ context.Context, value uint32) (uint32, error) {
 				return value + 1, nil
 			})
 			err = rt.WithInstance(ctx, fixture.wasm, func(*component.Instance) error {
@@ -369,7 +369,7 @@ func TestInlineInstanceReexportsChildFunction(t *testing.T) {
 			return fmt.Errorf("function exports = %v, want %v", names, paths)
 		}
 		for _, path := range names {
-			got, err := in.Invoke(ctx, path)
+			got, err := in.Call(ctx, path)
 			if err != nil {
 				return err
 			}
@@ -507,11 +507,16 @@ func pluginSet(t testing.TB, providers []wago.PluginProvider, config json.RawMes
 	return set
 }
 
-func loadService(t testing.TB, config json.RawMessage) (*wago.Runtime, *wagoplugin.Ref[component.Service]) {
-	return loadServiceWithLimits(t, config, component.CoreLimits{})
+type testCoreLimits struct {
+	Instances   uint32
+	MemoryBytes uint64
 }
 
-func loadServiceWithLimits(t testing.TB, config json.RawMessage, limits component.CoreLimits) (*wago.Runtime, *wagoplugin.Ref[component.Service]) {
+func loadService(t testing.TB, config json.RawMessage) (*wago.Runtime, *wagoplugin.Ref[component.Service]) {
+	return loadServiceWithLimits(t, config, testCoreLimits{})
+}
+
+func loadServiceWithLimits(t testing.TB, config json.RawMessage, limits testCoreLimits) (*wago.Runtime, *wagoplugin.Ref[component.Service]) {
 	t.Helper()
 	var ref *wagoplugin.Ref[component.Service]
 	provider := component.Provider()
@@ -567,7 +572,7 @@ func TestPluginClosesRealRustAdapterGraph(t *testing.T) {
 	defer rt.Close()
 
 	if err := ref.With(func(service component.Service) error {
-		return service.WithInstance(context.Background(), testfixtures.RealHello, func(*component.Instance) error { return nil })
+		return service.WithInstance(context.Background(), testfixtures.RealHello, func(*component.Instance) error { return nil }, component.WithAllowUnboundImports())
 	}); err != nil {
 		t.Fatalf("close real Rust wasm32-wasip2 adapter graph: %v", err)
 	}
@@ -817,7 +822,7 @@ func TestPreparedComponentCallsCopiedBinary(t *testing.T) {
 	}
 	defer rt.Close()
 	wasm := append([]byte(nil), adderWasm...)
-	prepared, err := rt.Prepare(ctx, wasm)
+	prepared, err := rt.Compile(ctx, wasm)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -838,11 +843,11 @@ func TestPreparedComponentCallsCopiedBinary(t *testing.T) {
 	}); err == nil {
 		t.Fatal("WithInstance succeeded after Close")
 	}
-	if _, err := rt.Prepare(ctx, wasm); err == nil {
+	if _, err := rt.Compile(ctx, wasm); err == nil {
 		t.Fatal("Prepare accepted an invalid component header")
 	}
 	invalidTypeSection := append(append([]byte(nil), adderWasm[:8]...), 7, 1, 1)
-	if _, err := rt.Prepare(ctx, invalidTypeSection); err == nil {
+	if _, err := rt.Compile(ctx, invalidTypeSection); err == nil {
 		t.Fatal("Prepare accepted a component with a truncated type declaration")
 	}
 }
@@ -929,7 +934,7 @@ func TestGraphCompilesAndClosesEachCoreModuleOnce(t *testing.T) {
 	}
 	err := ref.With(func(service component.Service) error {
 		return service.WithInstance(ctx, deepComponentWasm, func(in *component.Instance) error {
-			got, err := in.Invoke(ctx, "get")
+			got, err := in.Call(ctx, "get")
 			if err != nil || !reflect.DeepEqual(got, []component.Value{uint32(42)}) {
 				return fmt.Errorf("deep component returned %v, %v, want [42]", got, err)
 			}
@@ -946,7 +951,7 @@ func TestGraphCompilesAndClosesEachCoreModuleOnce(t *testing.T) {
 
 func TestEmbeddedRuntimeAppliesCoreMemoryLimit(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntimeWithLimits(ctx, component.CoreLimits{MemoryBytes: 1})
+	rt, err := component.NewRuntime(ctx, component.WithMaxMemory(1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -965,13 +970,13 @@ var forwardImportGroupWasm []byte
 
 func TestForwardImportGroupDoesNotUseCoreInstanceSlot(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntimeWithLimits(ctx, component.CoreLimits{Instances: 2})
+	rt, err := component.NewRuntime(ctx, component.WithMaxInstances(2))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rt.Close()
 	err = rt.WithInstance(ctx, forwardImportGroupWasm, func(in *component.Instance) error {
-		out, err := in.Invoke(ctx, "run")
+		out, err := in.Call(ctx, "run")
 		if err != nil {
 			return err
 		}
@@ -1005,7 +1010,7 @@ func TestForwardMixedImportGroupSharesExceptionTag(t *testing.T) {
 func checkForwardMixedImportGroup(t *testing.T, wasm []byte) {
 	t.Helper()
 	ctx := context.Background()
-	rt, err := component.NewRuntimeWithLimits(ctx, component.CoreLimits{Instances: 2})
+	rt, err := component.NewRuntime(ctx, component.WithMaxInstances(2))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1015,7 +1020,7 @@ func checkForwardMixedImportGroup(t *testing.T, wasm []byte) {
 			name string
 			want uint32
 		}{{"run", 11}, {"read", 16}} {
-			out, err := in.Invoke(ctx, check.name)
+			out, err := in.Call(ctx, check.name)
 			if err != nil {
 				return err
 			}

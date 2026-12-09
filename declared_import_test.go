@@ -45,7 +45,7 @@ func TestDeclaredHostImportResolvesOuterComposite(t *testing.T) {
 	}
 	defer rt.Close()
 
-	score := component.WithDeclaredImport("host", "score", func(_ context.Context, args []component.Value) ([]component.Value, error) {
+	score := component.WithHostFunc("host", "score", func(_ context.Context, args []component.Value) ([]component.Value, error) {
 		want := []component.Value{[]component.Value{[]component.Value{uint32(5), uint32(7)}, uint32(30)}}
 		if !reflect.DeepEqual(args, want) {
 			return nil, fmt.Errorf("score arguments = %#v, want %#v", args, want)
@@ -53,7 +53,7 @@ func TestDeclaredHostImportResolvesOuterComposite(t *testing.T) {
 		return []component.Value{uint32(42)}, nil
 	})
 	err = rt.WithInstance(ctx, declaredHostImport, func(in *component.Instance) error {
-		result, err := in.Invoke(ctx, "run")
+		result, err := in.Call(ctx, "run")
 		if err != nil {
 			return err
 		}
@@ -61,7 +61,7 @@ func TestDeclaredHostImportResolvesOuterComposite(t *testing.T) {
 			return fmt.Errorf("run result = %v, want [42]", result)
 		}
 		return nil
-	}, component.WithStrictHostImports(), score)
+	}, score)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,11 +78,11 @@ func TestPreparedComponentKeepsOwnedCompileCache(t *testing.T) {
 	if err := closed.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
-	score := component.WithDeclaredImport("host", "score", func(context.Context, []component.Value) ([]component.Value, error) {
+	score := component.WithHostFunc("host", "score", func(context.Context, []component.Value) ([]component.Value, error) {
 		return []component.Value{uint32(42)}, nil
 	})
 	source := append([]byte(nil), declaredHostImport...)
-	prepared, err := rt.Prepare(ctx, source, score)
+	prepared, err := rt.Compile(ctx, source, score)
 	clear(source)
 	if err != nil {
 		t.Fatal(err)
@@ -101,7 +101,7 @@ func TestPreparedComponentKeepsOwnedCompileCache(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			err := prepared.WithInstance(ctx, func(in *component.Instance) error {
-				got, err := in.Invoke(ctx, "run")
+				got, err := in.Call(ctx, "run")
 				if err != nil {
 					return err
 				}
@@ -139,7 +139,8 @@ func TestNestedResourceAliasRejectsDifferentTag(t *testing.T) {
 	err = rt.WithInstance(ctx, declaredHostNestedResource, func(*component.Instance) error {
 		t.Error("component with mismatched resource tags was instantiated")
 		return nil
-	}, component.WithResourceTag("store", "item", 1001),
+	}, component.WithAllowUnboundImports(),
+		component.WithResourceTag("store", "item", 1001),
 		component.WithResourceTag("ops#nested", "item", 1002))
 	if err == nil || !strings.Contains(err.Error(), "mismatched resource types") {
 		t.Fatalf("conflicting resource tags: %v", err)
@@ -168,27 +169,26 @@ func checkDeclaredHostResource(t *testing.T, wasm []byte, store, ops string) {
 	key := stateKey{}
 	var borrowed, dropped []uint32
 	options := []component.Option{
-		component.WithStrictHostImports(),
 		component.WithHostState(key, rep),
 		component.WithResourceTag(store, "item", tag),
 		component.WithHostResourceDtor(tag, func(_ context.Context, value uint32) error {
 			dropped = append(dropped, value)
 			return nil
 		}),
-		component.WithDeclaredInstanceImport(store, "make", func(call component.HostCall, _ []component.Value) ([]component.Value, error) {
+		component.WithHostFunc(store, "make", func(call component.HostCall, _ []component.Value) ([]component.Value, error) {
 			value, ok := call.Instance.HostState(key).(uint32)
 			if !ok {
 				return nil, fmt.Errorf("missing resource representation in host state")
 			}
 			return []component.Value{value}, nil
 		}),
-		component.WithDeclaredImport(ops, "check", func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		component.WithHostFunc(ops, "check", func(_ context.Context, args []component.Value) ([]component.Value, error) {
 			borrowed = append(borrowed, args[0].(uint32))
 			return nil, nil
 		}),
 	}
 	err = rt.WithInstance(ctx, wasm, func(in *component.Instance) error {
-		_, err := in.Invoke(ctx, "run")
+		_, err := in.Call(ctx, "run")
 		return err
 	}, options...)
 	if err != nil {
