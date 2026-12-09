@@ -6,7 +6,7 @@
       "definition": {
         "id": "github.com/wago-org/component-model",
         "name": "Wago Component Model",
-        "version": "0.1.7",
+        "version": "0.2.0",
         "description": "WebAssembly Component Model execution and Canonical ABI linking for Wago.",
         "stability": "experimental",
         "compatibility": {
@@ -71,7 +71,7 @@
           }
         ]
       },
-      "definitionDigest": "sha256:f20be6c962b16f8a618c1dd01883bb3a1401582df90ad758b5f17f95d111a325"
+      "definitionDigest": "sha256:f6bf31a75e0bcb0c4961ca4633b67dafda36f24b94879b5a5fcc847d1352273f"
     }
   ]
 }

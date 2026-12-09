@@ -451,7 +451,7 @@ func testDefinition(id string) wago.PluginDefinition {
 
 func consumerProvider(ref **wagoplugin.Ref[component.Service]) wago.PluginProvider {
 	definition := testDefinition("example.com/component-consumer")
-	definition.Requires = []wago.PluginRequirement{{ID: component.PluginID, Version: "^0.1.0"}}
+	definition.Requires = []wago.PluginRequirement{{ID: component.PluginID, Version: "^0.2.0"}}
 	definition.Consumes = []wago.ContractRequirement{{
 		ID: component.Contract.ID(), Major: component.Contract.Major(), Mode: wago.ContractRequired,
 	}}

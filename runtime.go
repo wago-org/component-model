@@ -84,7 +84,7 @@ func NewRuntime(ctx context.Context, wagoRT *wago.Runtime, opts ...RuntimeOption
 		}
 		break
 	}
-	dependency := wago.PluginRequirement{ID: PluginID, Version: "^0.1.0"}
+	dependency := wago.PluginRequirement{ID: PluginID, Version: "^0.2.0"}
 	consumer := wago.PluginProvider{
 		Definition: wago.PluginDefinition{
 			ID: embedderID, Version: "1.0.0", Name: "Component Model embedder",
