@@ -54,7 +54,7 @@ func TestPreparedImportsMatchBinaryMetadata(t *testing.T) {
 	}
 	defer prepared.Close()
 	want := []component.Import{{Name: "host", Kind: component.ImportInstance, Implements: "example:host/outer@1.0.0"}}
-	standalone, err := component.Imports(declaredHostEnclosingResource)
+	standalone, err := component.InspectImports(declaredHostEnclosingResource)
 	if err != nil || !reflect.DeepEqual(standalone, want) {
 		t.Fatalf("binary imports = (%v, %v), want %v", standalone, err, want)
 	}
@@ -189,7 +189,7 @@ func TestComponentStartKeepsInstantiationOrder(t *testing.T) {
 			}
 			defer rt.Close()
 			var phases []uint32
-			mark := component.Func("mark", "", func(_ context.Context, phase uint32) error {
+			mark := component.WithHostFunc("mark", "", func(_ context.Context, phase uint32) error {
 				phases = append(phases, phase)
 				return nil
 			})
@@ -215,7 +215,7 @@ func TestComponentStartTrapSkipsLaterInstantiations(t *testing.T) {
 	defer rt.Close()
 	var phases []uint32
 	trap := errors.New("startup failed")
-	mark := component.Func("mark", "", func(_ context.Context, phase uint32) error {
+	mark := component.WithHostFunc("mark", "", func(_ context.Context, phase uint32) error {
 		phases = append(phases, phase)
 		if phase == 2 {
 			return trap
@@ -245,7 +245,7 @@ func TestComponentStartExportsValue(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
-	step := component.Func("step", "", func(_ context.Context, value uint32) (uint32, error) {
+	step := component.WithHostFunc("step", "", func(_ context.Context, value uint32) (uint32, error) {
 		return value + 1, nil
 	})
 	err = rt.WithInstance(ctx, componentStartValueWasm, func(in *component.Instance) error {
@@ -254,7 +254,7 @@ func TestComponentStartExportsValue(t *testing.T) {
 			return fmt.Errorf("output = %v, %v, want 42", value, ok)
 		}
 		return nil
-	}, component.ValueImport("input", uint32(41)), step)
+	}, component.WithValue("input", uint32(41)), step)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,11 +267,11 @@ func TestComponentStartPassesValueToNestedInstance(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
-	transform := component.Func("transform", "", func(_ context.Context, value string) (string, error) {
+	transform := component.WithHostFunc("transform", "", func(_ context.Context, value string) (string, error) {
 		return value + " world", nil
 	})
 	var observed string
-	observe := component.Func("observe", "", func(_ context.Context, value string) error {
+	observe := component.WithHostFunc("observe", "", func(_ context.Context, value string) error {
 		observed = value
 		return nil
 	})
@@ -280,7 +280,7 @@ func TestComponentStartPassesValueToNestedInstance(t *testing.T) {
 			return fmt.Errorf("observed %q, want hello world", observed)
 		}
 		return nil
-	}, component.ValueImport("input", "hello"), transform, observe)
+	}, component.WithValue("input", "hello"), transform, observe)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,11 +309,11 @@ func TestComponentStartConsumesAliasedValue(t *testing.T) {
 			}
 			defer rt.Close()
 			var observed uint32
-			observe := component.Func("observe", "", func(_ context.Context, value uint32) error {
+			observe := component.WithHostFunc("observe", "", func(_ context.Context, value uint32) error {
 				observed = value
 				return nil
 			})
-			increment := component.Func("increment", "", func(_ context.Context, value uint32) (uint32, error) {
+			increment := component.WithHostFunc("increment", "", func(_ context.Context, value uint32) (uint32, error) {
 				return value + 1, nil
 			})
 			err = rt.WithInstance(ctx, fixture.wasm, func(*component.Instance) error {
@@ -321,7 +321,7 @@ func TestComponentStartConsumesAliasedValue(t *testing.T) {
 					return fmt.Errorf("observed %d, want %d", observed, fixture.want)
 				}
 				return nil
-			}, component.ValueImport("input", uint32(41)), increment, observe)
+			}, component.WithValue("input", uint32(41)), increment, observe)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -572,7 +572,7 @@ func TestPluginClosesRealRustAdapterGraph(t *testing.T) {
 	defer rt.Close()
 
 	if err := ref.With(func(service component.Service) error {
-		return service.WithInstance(context.Background(), testfixtures.RealHello, func(*component.Instance) error { return nil }, component.AllowUnboundImports())
+		return service.WithInstance(context.Background(), testfixtures.RealHello, func(*component.Instance) error { return nil }, component.WithAllowUnboundImports())
 	}); err != nil {
 		t.Fatalf("close real Rust wasm32-wasip2 adapter graph: %v", err)
 	}

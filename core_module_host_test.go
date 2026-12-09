@@ -53,10 +53,10 @@ func TestWithCoreModuleValidatesImportedInstanceModule(t *testing.T) {
 	if err := instantiate(); err == nil || !strings.Contains(err.Error(), `no host core module registered for "foo" "a-module"`) {
 		t.Fatalf("missing module error = %v", err)
 	}
-	if err := instantiate(component.CoreModule("foo", "a-module", coreModuleExportingFunc)); err == nil || !strings.Contains(err.Error(), `type mismatch in export `+"`f`") {
+	if err := instantiate(component.WithCoreModule("foo", "a-module", coreModuleExportingFunc)); err == nil || !strings.Contains(err.Error(), `type mismatch in export `+"`f`") {
 		t.Fatalf("wrong module error = %v", err)
 	}
-	if err := instantiate(component.CoreModule("foo", "a-module", coreModuleExportingGlobal)); err != nil {
+	if err := instantiate(component.WithCoreModule("foo", "a-module", coreModuleExportingGlobal)); err != nil {
 		t.Fatalf("matching module: %v", err)
 	}
 }
@@ -77,11 +77,11 @@ func TestWithCoreModuleValidatesDirectModule(t *testing.T) {
 	if err := runtime.WithInstance(ctx, directCoreModuleComponent, invoke); err == nil || !strings.Contains(err.Error(), `"body"`) || entered {
 		t.Fatalf("missing module error = %v, entered = %t", err, entered)
 	}
-	wrong := component.CoreModule("body", "", coreModuleExportingGlobal)
+	wrong := component.WithCoreModule("body", "", coreModuleExportingGlobal)
 	if err := runtime.WithInstance(ctx, directCoreModuleComponent, invoke, wrong); err == nil || !strings.Contains(err.Error(), "type mismatch in export `f`") || entered {
 		t.Fatalf("wrong module error = %v, entered = %t", err, entered)
 	}
-	match := component.CoreModule("body", "", coreModuleExportingFunc)
+	match := component.WithCoreModule("body", "", coreModuleExportingFunc)
 	if err := runtime.WithInstance(ctx, directCoreModuleComponent, invoke, match); err != nil || !entered {
 		t.Fatalf("matching module error = %v, entered = %t", err, entered)
 	}
@@ -108,7 +108,7 @@ func TestExportedCoreModuleFeedsImportedInstance(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := runtime.WithInstance(ctx, coreModuleConsumerComponent, func(*component.Instance) error { return nil },
-		component.CoreModule("foo", "a-module", module)); err != nil {
+		component.WithCoreModule("foo", "a-module", module)); err != nil {
 		t.Fatalf("consume exported core module: %v", err)
 	}
 }
@@ -122,7 +122,7 @@ func TestWithCoreModuleOwnsRegisteredBytes(t *testing.T) {
 	defer runtime.Close()
 
 	module := append([]byte(nil), coreModuleExportingGlobal...)
-	option := component.CoreModule("foo", "a-module", module)
+	option := component.WithCoreModule("foo", "a-module", module)
 	module[0] = 0xff
 	if err := runtime.WithInstance(ctx, importedCoreModuleComponent, func(*component.Instance) error { return nil }, option); err != nil {
 		t.Fatalf("instantiate after caller mutation: %v", err)

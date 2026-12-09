@@ -6,74 +6,134 @@ import (
 	"github.com/wago-org/component-model/internal/instance"
 )
 
-// Options combines multiple options into a single Option.
-func Options(opts ...Option) Option { return instance.WithOptions(opts...) }
-
-// AllowUnboundImports permits instantiating components with missing host
-// imports. By default, missing imports fail closed before guest code runs.
-func AllowUnboundImports() Option { return instance.WithAllowUnboundImports() }
-
-// MaxHandles caps the number of live resource, stream, future, and subtask
-// handles in one component instance. The default is 4096.
-func MaxHandles(max uint32) Option { return instance.WithMaxHandles(max) }
-
-// ValueImport supplies a standalone component value import by name. The linker
-// checks its shape against the binary's declared type during instantiation.
-func ValueImport(name string, value Value) Option {
-	return instance.WithValue(name, value)
+// Imports collects host bindings (functions, resources, core modules, values)
+// for a component, mirroring wago.Imports. Pass it to Compile or WithInstance
+// via WithImports (or to wasi via wasi.WithImports).
+type Imports struct {
+	opts []Option
 }
 
-// CoreModule supplies a core WebAssembly module to a component import.
-// For a direct core module import, pass its import name as iface and leave
-// name empty. For an interface member, pass the interface and member names.
-func CoreModule(iface, name string, wasm []byte) Option {
-	return instance.WithCoreModule(iface, name, wasm)
+// NewImports returns an empty component import set.
+func NewImports() *Imports { return &Imports{} }
+
+// HostFunc binds a Go function to iface/name using the signature declared in
+// the component. See WithHostFunc for supported Go function signatures.
+func (im *Imports) HostFunc(iface, name string, fn any) *Imports {
+	im.opts = append(im.opts, WithHostFunc(iface, name, fn))
+	return im
 }
 
-// AsyncFunc registers both calling conventions of a WIT async import using
-// the signature declared in the component. A synchronous lower uses syncFn
-// and an async lower uses asyncFn.
-func AsyncFunc(iface, name string, syncFn HostFunc, asyncFn AsyncHostFunc) Option {
-	return instance.WithDeclaredImportModes(iface, name, syncFn, asyncFn)
-}
-
-// InterfaceBuilder groups host imports belonging to a single WIT interface.
-type InterfaceBuilder struct {
-	iface string
-	opts  []Option
-}
-
-// Interface starts a builder for host imports under iface (for example
-// "example:host/math@1.0.0"). Call Build to obtain an Option.
-func Interface(iface string) *InterfaceBuilder {
-	return &InterfaceBuilder{iface: iface}
-}
-
-// Func adds a host function member to the interface. See component.Func for
-// supported Go function signatures.
-func (b *InterfaceBuilder) Func(name string, fn any) *InterfaceBuilder {
-	b.opts = append(b.opts, Func(b.iface, name, fn))
-	return b
+// AsyncFunc binds both synchronous and asynchronous lowering handlers for a
+// WIT async import using the component's declared signature.
+func (im *Imports) AsyncFunc(iface, name string, syncFn HostFunc, asyncFn AsyncHostFunc) *Imports {
+	im.opts = append(im.opts, WithAsyncFunc(iface, name, syncFn, asyncFn))
+	return im
 }
 
 // Resource registers an imported resource identity and optional Go destructor.
-func (b *InterfaceBuilder) Resource(name string, tag uint32, dtor func(ctx context.Context, rep uint32) error) *InterfaceBuilder {
-	b.opts = append(b.opts, WithResourceTag(b.iface, name, tag))
+func (im *Imports) Resource(iface, name string, tag uint32, dtor func(ctx context.Context, rep uint32) error) *Imports {
+	im.opts = append(im.opts, WithResourceTag(iface, name, tag))
 	if dtor != nil {
-		b.opts = append(b.opts, WithHostResourceDtor(tag, dtor))
+		im.opts = append(im.opts, WithHostResourceDtor(tag, dtor))
 	}
-	return b
+	return im
 }
 
-// CoreModule adds a core WebAssembly module member to the interface.
-func (b *InterfaceBuilder) CoreModule(name string, wasm []byte) *InterfaceBuilder {
-	b.opts = append(b.opts, CoreModule(b.iface, name, wasm))
-	return b
+// CoreModule binds a core WebAssembly module import. For a direct core module
+// import, pass its import name as iface and "" as name.
+func (im *Imports) CoreModule(iface, name string, wasm []byte) *Imports {
+	im.opts = append(im.opts, WithCoreModule(iface, name, wasm))
+	return im
 }
 
-// Build returns a single Option containing every binding added to the builder.
-func (b *InterfaceBuilder) Build() Option {
-	return Options(b.opts...)
+// Value binds a standalone component value import by name.
+func (im *Imports) Value(name string, value Value) *Imports {
+	im.opts = append(im.opts, WithValue(name, value))
+	return im
+}
+
+// Add appends raw component options to this import set.
+func (im *Imports) Add(opts ...Option) *Imports {
+	im.opts = append(im.opts, opts...)
+	return im
+}
+
+// Interface returns a scoped view for registering multiple members under the
+// same WIT interface name.
+func (im *Imports) Interface(iface string) *InterfaceImports {
+	return &InterfaceImports{imports: im, iface: iface}
+}
+
+// Option returns a single Option containing all bindings currently in im.
+func (im *Imports) Option() Option {
+	if im == nil {
+		return nil
+	}
+	return WithOptions(im.opts...)
+}
+
+// InterfaceImports registers members belonging to one WIT interface on an
+// Imports set.
+type InterfaceImports struct {
+	imports *Imports
+	iface   string
+}
+
+// HostFunc binds a Go function member on this interface.
+func (i *InterfaceImports) HostFunc(name string, fn any) *InterfaceImports {
+	i.imports.HostFunc(i.iface, name, fn)
+	return i
+}
+
+// Resource binds a resource identity and optional destructor on this interface.
+func (i *InterfaceImports) Resource(name string, tag uint32, dtor func(ctx context.Context, rep uint32) error) *InterfaceImports {
+	i.imports.Resource(i.iface, name, tag, dtor)
+	return i
+}
+
+// CoreModule binds a core WebAssembly module member on this interface.
+func (i *InterfaceImports) CoreModule(name string, wasm []byte) *InterfaceImports {
+	i.imports.CoreModule(i.iface, name, wasm)
+	return i
+}
+
+// WithImports applies all bindings collected in imports.
+func WithImports(imports *Imports) Option {
+	if imports == nil {
+		return nil
+	}
+	return imports.Option()
+}
+
+// WithOptions combines multiple options into a single Option.
+func WithOptions(opts ...Option) Option { return instance.WithOptions(opts...) }
+
+// WithAllowUnboundImports permits instantiating components with missing host
+// imports. By default, missing imports fail closed before guest code runs.
+func WithAllowUnboundImports() Option { return instance.WithAllowUnboundImports() }
+
+// WithMaxHandles caps the number of live resource, stream, future, and subtask
+// handles in one component instance. The default is 4096.
+func WithMaxHandles(max uint32) Option { return instance.WithMaxHandles(max) }
+
+// WithValue supplies a standalone component value import by name. The linker
+// checks its shape against the binary's declared type during instantiation.
+func WithValue(name string, value Value) Option {
+	return instance.WithValue(name, value)
+}
+
+// WithCoreModule supplies a core WebAssembly module to a component import.
+// For a direct core module import, pass its import name as iface and leave
+// name empty. For an interface member, pass the interface and member names.
+func WithCoreModule(iface, name string, wasm []byte) Option {
+	return instance.WithCoreModule(iface, name, wasm)
+}
+
+// WithAsyncFunc registers both calling conventions of a WIT async import using
+// the signature declared in the component. A synchronous lower uses syncFn
+// and an async lower uses asyncFn.
+func WithAsyncFunc(iface, name string, syncFn HostFunc, asyncFn AsyncHostFunc) Option {
+	return instance.WithDeclaredImportModes(iface, name, syncFn, asyncFn)
 }
 
 // --- Low-level host-world options (used by WASI and custom WIT hosts) ---

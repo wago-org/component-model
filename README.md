@@ -54,23 +54,24 @@ sum, err := component.Call[uint32](ctx, comp, "add", uint32(2), uint32(3))
 
 ## Host functions
 
-Pass ordinary Go functions with `component.Func`. The linker reads the WIT
-signature directly from the component and checks parameter and return types
-automatically:
+Register Go functions with `component.NewImports()`, mirroring `wago.NewImports()`.
+The linker reads the WIT signature directly from the component and checks
+parameter and return types automatically:
 
 ```go
-comp, err := rt.Compile(ctx, wasm,
-    component.Func("example:host/math@1.0.0", "increment", func(v uint32) uint32 {
-        return v + 1
-    }),
-    component.Func("example:host/log@1.0.0", "write", func(ctx context.Context, msg string) error {
-        fmt.Println(msg)
-        return nil
-    }),
-)
+imports := component.NewImports()
+imports.HostFunc("example:host/math@1.0.0", "increment", func(v uint32) uint32 {
+    return v + 1
+})
+imports.HostFunc("example:host/log@1.0.0", "write", func(ctx context.Context, msg string) error {
+    fmt.Println(msg)
+    return nil
+})
+
+comp, err := rt.Compile(ctx, wasm, component.WithImports(imports))
 ```
 
-`component.Func` accepts:
+`HostFunc` (and the single-function option `component.WithHostFunc`) accepts:
 - Ordinary Go functions with optional leading `context.Context`, any number of
   supported parameters (`bool`, `int8`..`int64`, `uint8`..`uint64`, `float32`,
   `float64`, `component.Char`, `string`, `[]byte`), and `()`, `error`, `R`, or
@@ -78,17 +79,17 @@ comp, err := rt.Compile(ctx, wasm,
 - Raw `component.HostFunc`, `component.InstanceHostFunc`, or `component.AsyncHostFunc`.
 - Standalone function imports by passing `""` as the member name.
 
-Group multiple members of an interface with `component.Interface`:
+Group multiple members of an interface with `imports.Interface`:
 
 ```go
-host := component.Interface("example:host/math@1.0.0").
-    Func("add", func(a, b uint32) uint32 { return a + b }).
-    Func("sub", func(a, b uint32) uint32 { return a - b }).
-    Build()
+imports := component.NewImports()
+imports.Interface("example:host/math@1.0.0").
+    HostFunc("add", func(a, b uint32) uint32 { return a + b }).
+    HostFunc("sub", func(a, b uint32) uint32 { return a - b })
 ```
 
 Missing host imports fail closed before guest code runs. Pass
-`component.AllowUnboundImports()` only when intentionally instantiating a
+`component.WithAllowUnboundImports()` only when intentionally instantiating a
 component with unused imports.
 
 ## Multiple calls on one instance
@@ -116,7 +117,7 @@ err = comp.WithInstance(ctx, func(in *component.Instance) error {
 
 - **Strict imports by default:** unbound host imports fail before guest code runs.
 - **Anti-amplification budget:** Canonical ABI lifts bound materialized host memory (64 MiB per transfer).
-- **Handle table limit:** each instance defaults to 4,096 live handles (configurable via `component.MaxHandles(n)`).
+- **Handle table limit:** each instance defaults to 4,096 live handles (configurable via `component.WithMaxHandles(n)`).
 - **Core instance & memory limits:** configure runtime-wide budgets with `component.WithMaxInstances(n)` and `component.WithMaxMemory(bytes)`:
 
 ```go

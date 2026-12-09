@@ -42,11 +42,11 @@ func Call[R any](ctx context.Context, c Caller, export string, args ...Value) (R
 	return result, nil
 }
 
-// Func registers a Go function as the host implementation of iface/name using
-// the signature declared in the component. For a standalone function import,
-// pass its import name as iface and "" as name.
+// WithHostFunc registers a Go function as the host implementation of iface/name
+// using the signature declared in the component. For a standalone function
+// import, pass its import name as iface and "" as name.
 //
-// Func accepts:
+// WithHostFunc accepts:
 //   - Ordinary Go functions with optional leading context.Context, any number
 //     of supported parameters (bool, int8..64, uint8..64, float32, float64,
 //     Char, string, []byte), and (), error, R, or (R, error) returns.
@@ -56,7 +56,7 @@ func Call[R any](ctx context.Context, c Caller, export string, args ...Value) (R
 //
 // Typed Go functions also serve async-lowered imports: they run concurrently
 // and should honor context cancellation when accepting context.Context.
-func Func(iface, name string, fn any) Option {
+func WithHostFunc(iface, name string, fn any) Option {
 	if fn == nil {
 		return instance.WithRegistrationError(fmt.Errorf("component: Func %q %q requires a non-nil function", iface, name))
 	}

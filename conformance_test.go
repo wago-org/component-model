@@ -348,9 +348,9 @@ func runConformanceInstance(t *testing.T, service component.Service, fixtureRoot
 		t.Fatalf("configure registered core modules: %v", err)
 	}
 	if testCase.ID == "async__task-builtins__0017__L396" {
-		opts = append(opts, component.Func("host", "return-hi", func() string { return "hi" }))
+		opts = append(opts, component.WithHostFunc("host", "return-hi", func() string { return "hi" }))
 	}
-	opts = append([]component.Option{component.AllowUnboundImports()}, opts...)
+	opts = append([]component.Option{component.WithAllowUnboundImports()}, opts...)
 	opts = append(opts, conformanceCancelHostOptions(t, testCase.ID)...)
 	opts = append(opts, conformanceResourceHostOptions(testCase.ID)...)
 	opts = append(opts, conformanceStrictHostOptions(testCase.ID)...)
@@ -454,7 +454,7 @@ func conformanceInstanceHostOptions(id string) []component.Option {
 		}
 	case "async__lower__0000__L4":
 		return []component.Option{
-			component.Func("host-echo-u32", "", func(_ context.Context, args []component.Value, call *component.AsyncCall) error {
+			component.WithHostFunc("host-echo-u32", "", func(_ context.Context, args []component.Value, call *component.AsyncCall) error {
 				return call.Resolve(args)
 			}),
 		}
@@ -463,12 +463,12 @@ func conformanceInstanceHostOptions(id string) []component.Option {
 	case "instance__0010__L191":
 		iface, member, value = "host#nested", "return-four", 4
 	case "instance__0011__L216", "instance__0012__L224":
-		return []component.Option{component.CoreModule("host", "simple-module", conformanceSimpleCoreModule)}
+		return []component.Option{component.WithCoreModule("host", "simple-module", conformanceSimpleCoreModule)}
 	default:
 		return nil
 	}
 	return []component.Option{
-		component.Func(iface, member, func(context.Context, []component.Value) ([]component.Value, error) {
+		component.WithHostFunc(iface, member, func(context.Context, []component.Value) ([]component.Value, error) {
 			return []component.Value{value}, nil
 		}),
 	}
@@ -494,7 +494,7 @@ func conformanceStrictHostOptions(id string) []component.Option {
 			iface, name, result = "host", "return-three", 3
 		}
 		return []component.Option{
-			component.Func(iface, name, func() uint32 { return result }),
+			component.WithHostFunc(iface, name, func() uint32 { return result }),
 		}
 	case "linking__0005__L16", "resources__0006__L166", "import__0002__L15", "resources__0012__L220":
 		return nil
@@ -519,24 +519,23 @@ func conformanceResourceHostOptions(id string) []component.Option {
 	}
 	accept := func(context.Context, []component.Value) ([]component.Value, error) { return nil, nil }
 	var drops, lastDrop uint32
-	return []component.Option{
-		component.Interface("host").
-			Resource("resource1", tag, func(_ context.Context, rep uint32) error {
-				drops++
-				lastDrop = rep
-				return nil
-			}).
-			Func("[constructor]resource1", func(_ context.Context, args []component.Value) ([]component.Value, error) {
-				return args, nil
-			}).
-			Func("[static]resource1.assert", assertRep).
-			Func("[static]resource1.last-drop", func() uint32 { return lastDrop }).
-			Func("[static]resource1.drops", func() uint32 { return drops }).
-			Func("[method]resource1.simple", assertRep).
-			Func("[method]resource1.take-borrow", accept).
-			Func("[method]resource1.take-own", accept).
-			Build(),
-	}
+	imports := component.NewImports()
+	imports.Interface("host").
+		Resource("resource1", tag, func(_ context.Context, rep uint32) error {
+			drops++
+			lastDrop = rep
+			return nil
+		}).
+		HostFunc("[constructor]resource1", func(_ context.Context, args []component.Value) ([]component.Value, error) {
+			return args, nil
+		}).
+		HostFunc("[static]resource1.assert", assertRep).
+		HostFunc("[static]resource1.last-drop", func() uint32 { return lastDrop }).
+		HostFunc("[static]resource1.drops", func() uint32 { return drops }).
+		HostFunc("[method]resource1.simple", assertRep).
+		HostFunc("[method]resource1.take-borrow", accept).
+		HostFunc("[method]resource1.take-own", accept)
+	return []component.Option{component.WithImports(imports)}
 }
 
 func conformanceCancelHostOptions(t *testing.T, id string) []component.Option {
@@ -569,9 +568,9 @@ func conformanceCancelHostOptions(t *testing.T, id string) []component.Option {
 		const tag uint32 = 1000
 		return []component.Option{
 			component.WithResourceTag("host", "resource1", tag),
-			component.Func("host", "[constructor]resource1",
+			component.WithHostFunc("host", "[constructor]resource1",
 				func(_ context.Context, args []component.Value) ([]component.Value, error) { return args, nil }),
-			component.Func("host", "[method]resource1.never-return",
+			component.WithHostFunc("host", "[method]resource1.never-return",
 				func(_ context.Context, args []component.Value, call *component.AsyncCall) error {
 					if args[0] != uint32(100) {
 						return fmt.Errorf("borrowed host resource = %v, want 100", args[0])
@@ -581,7 +580,7 @@ func conformanceCancelHostOptions(t *testing.T, id string) []component.Option {
 				}),
 		}
 	case "async__cancel-host__0002__L85", "async__cancel-host__0004__L172", "async__cancel-host__0008__L389":
-		return []component.Option{component.AsyncFunc("host", "return-two-slowly",
+		return []component.Option{component.WithAsyncFunc("host", "return-two-slowly",
 			func(context.Context, []component.Value) ([]component.Value, error) {
 				return []component.Value{int32(2)}, nil
 			}, func(_ context.Context, _ []component.Value, call *component.AsyncCall) error {
@@ -589,7 +588,7 @@ func conformanceCancelHostOptions(t *testing.T, id string) []component.Option {
 				return nil
 			})}
 	case "async__cancel-host__0006__L264":
-		return []component.Option{component.Func("host", "echo-slowly",
+		return []component.Option{component.WithHostFunc("host", "echo-slowly",
 			func(_ context.Context, args []component.Value, call *component.AsyncCall) error {
 				deferred(call, args[0])
 				return nil
@@ -639,7 +638,7 @@ func conformanceCoreModuleOptions(fixtureRoot string, wasm []byte, registrations
 				return nil, err
 			}
 			if ok {
-				opts = append(opts, component.CoreModule(imported.Name, moduleName, moduleBytes))
+				opts = append(opts, component.WithCoreModule(imported.Name, moduleName, moduleBytes))
 			}
 		}
 	}

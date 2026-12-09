@@ -38,23 +38,23 @@ func TestHostInterfaceReexports(t *testing.T) {
 	calls := 0
 	options := []component.Option{
 		component.WithResourceTag("host", "item", tag),
-		component.Func("host", "make", func(call component.HostCall, _ []component.Value) ([]component.Value, error) {
+		component.WithHostFunc("host", "make", func(call component.HostCall, _ []component.Value) ([]component.Value, error) {
 			if call.Instance == nil {
 				return nil, fmt.Errorf("missing callback instance")
 			}
 			return []component.Value{rep}, nil
 		}),
-		component.Func("host", "inspect", func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		component.WithHostFunc("host", "inspect", func(_ context.Context, args []component.Value) ([]component.Value, error) {
 			return args, nil
 		}),
-		component.Func("host", "increment", func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		component.WithHostFunc("host", "increment", func(_ context.Context, args []component.Value) ([]component.Value, error) {
 			calls++
 			return []component.Value{args[0].(uint32) + 1}, nil
 		}),
-		component.Func("external", "", func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		component.WithHostFunc("external", "", func(_ context.Context, args []component.Value) ([]component.Value, error) {
 			return []component.Value{args[0].(uint32) + 1}, nil
 		}),
-		component.Func("host#text", "join", func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		component.WithHostFunc("host#text", "join", func(_ context.Context, args []component.Value) ([]component.Value, error) {
 			return []component.Value{args[0].(string) + args[1].(string)}, nil
 		}),
 	}
@@ -114,7 +114,7 @@ func TestAsyncHostInterfaceReexports(t *testing.T) {
 
 	const tag = uint32(1202)
 	var external *component.AsyncCall
-	option := component.Func("host", "read", func(_ context.Context, args []component.Value, call *component.AsyncCall) error {
+	option := component.WithHostFunc("host", "read", func(_ context.Context, args []component.Value, call *component.AsyncCall) error {
 		switch args[0].(uint32) {
 		case 1:
 			return call.Resolve(args)
@@ -189,7 +189,7 @@ func TestAsyncHostInterfaceReexportsThroughComposition(t *testing.T) {
 	defer rt.Close()
 
 	var calledIn *component.Instance
-	option := component.Func("host", "double", func(ctx context.Context, args []component.Value, call *component.AsyncCall) error {
+	option := component.WithHostFunc("host", "double", func(ctx context.Context, args []component.Value, call *component.AsyncCall) error {
 		calledIn = call.HostCall(ctx).Instance
 		return call.Resolve([]component.Value{2 * args[0].(uint32)})
 	})
@@ -221,12 +221,12 @@ func TestHostFuncAsync(t *testing.T) {
 				}
 				return []component.Value{value}, nil
 			})
-			return component.Func("host", "double", adapter.Async())
+			return component.WithHostFunc("host", "double", adapter.Async())
 		})
 	})
 	t.Run("typed", func(t *testing.T) {
 		testAsyncHostFunction(t, func(fn func(context.Context, uint32) (uint32, error)) component.Option {
-			return component.Func("host", "double", fn)
+			return component.WithHostFunc("host", "double", fn)
 		})
 	})
 }
@@ -334,7 +334,7 @@ func TestPendingCallSeparatesInvocationAndWaitCancellation(t *testing.T) {
 	defer rt.Close()
 
 	var external *component.AsyncCall
-	option := component.Func("host", "double", func(_ context.Context, _ []component.Value, call *component.AsyncCall) error {
+	option := component.WithHostFunc("host", "double", func(_ context.Context, _ []component.Value, call *component.AsyncCall) error {
 		external = call
 		return nil
 	})
@@ -389,7 +389,7 @@ func TestAsyncHostCallKeepsItsOriginalScheduler(t *testing.T) {
 	defer rt.Close()
 
 	var current *component.AsyncCall
-	option := component.Func("host", "double", func(_ context.Context, _ []component.Value, call *component.AsyncCall) error {
+	option := component.WithHostFunc("host", "double", func(_ context.Context, _ []component.Value, call *component.AsyncCall) error {
 		current = call
 		return nil
 	})
@@ -430,7 +430,7 @@ func TestAsyncHostInterfaceReexportsLoweredBySibling(t *testing.T) {
 	defer rt.Close()
 	var owners []*component.Instance
 	var external *component.AsyncCall
-	option := component.Func("host", "double", func(ctx context.Context, args []component.Value, call *component.AsyncCall) error {
+	option := component.WithHostFunc("host", "double", func(ctx context.Context, args []component.Value, call *component.AsyncCall) error {
 		owners = append(owners, call.HostCall(ctx).Instance)
 		value := args[0].(uint32)
 		if value == 22 {
@@ -498,7 +498,7 @@ func TestAsyncHostResourceReexportsDroppedBySibling(t *testing.T) {
 	},
 		component.WithResourceTag("host", "item", tag),
 		component.WithHostState(stateKey{}, rep),
-		component.Func("host", "make", func(ctx context.Context, _ []component.Value, call *component.AsyncCall) error {
+		component.WithHostFunc("host", "make", func(ctx context.Context, _ []component.Value, call *component.AsyncCall) error {
 			if state := call.HostCall(ctx).Instance.HostState(stateKey{}); state != rep {
 				return fmt.Errorf("host state = %v, want %d", state, rep)
 			}
@@ -542,7 +542,7 @@ func TestForwardedHostResourceTypeArgument(t *testing.T) {
 	},
 		component.WithResourceTag("host", "item", tag),
 		component.WithHostState(stateKey{}, rep),
-		component.Func("host", "make", func(call component.HostCall, _ []component.Value) ([]component.Value, error) {
+		component.WithHostFunc("host", "make", func(call component.HostCall, _ []component.Value) ([]component.Value, error) {
 			if state := call.Instance.HostState(stateKey{}); state != rep {
 				return nil, fmt.Errorf("host state = %v, want %d", state, rep)
 			}

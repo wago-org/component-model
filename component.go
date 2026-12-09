@@ -9,11 +9,12 @@
 //	}
 //	defer rt.Close()
 //
-//	comp, err := rt.Compile(ctx, wasm,
-//		component.Func("example:host/math@1.0.0", "add", func(a, b uint32) uint32 {
-//			return a + b
-//		}),
-//	)
+//	imports := component.NewImports()
+//	imports.HostFunc("example:host/math@1.0.0", "add", func(a, b uint32) uint32 {
+//		return a + b
+//	})
+//
+//	comp, err := rt.Compile(ctx, wasm, component.WithImports(imports))
 //	if err != nil {
 //		return err
 //	}

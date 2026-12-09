@@ -45,9 +45,9 @@ type Import struct {
 	ExternalID    *string
 }
 
-// Imports reads top-level import metadata in declaration order without
+// InspectImports reads top-level import metadata in declaration order without
 // decoding or compiling the nested modules.
-func Imports(wasm []byte) ([]Import, error) {
+func InspectImports(wasm []byte) ([]Import, error) {
 	imports, err := binary.ReadImports(wasm)
 	if err != nil {
 		return nil, err

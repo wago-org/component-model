@@ -20,11 +20,12 @@ func TestSimpleFuncWithoutContextOrError(t *testing.T) {
 	defer rt.Close()
 
 	var notified uint32
-	comp, err := rt.Compile(ctx, typedHostComponent,
-		component.Func("adjust", "", func(v int8) int8 { return v + 10 }),
-		component.Func("transform", "", func(data []byte) []byte { return append(data, 99) }),
-		component.Func("notify", "", func(v uint32) { notified = v }),
-	)
+	imports := component.NewImports()
+	imports.HostFunc("adjust", "", func(v int8) int8 { return v + 10 })
+	imports.HostFunc("transform", "", func(data []byte) []byte { return append(data, 99) })
+	imports.HostFunc("notify", "", func(v uint32) { notified = v })
+
+	comp, err := rt.Compile(ctx, typedHostComponent, component.WithImports(imports))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +67,7 @@ func TestStrictHostImportsEnabledByDefault(t *testing.T) {
 	// Explicit opt-out allows instantiation when unused imports are omitted.
 	err = rt.WithInstance(ctx, declaredHostImport, func(*component.Instance) error {
 		return nil
-	}, component.AllowUnboundImports())
+	}, component.WithAllowUnboundImports())
 	if err != nil {
 		t.Fatalf("AllowUnboundImports failed: %v", err)
 	}
@@ -94,7 +95,7 @@ func TestFuncRejectsInvalidSignaturesWithoutPanicking(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := rt.WithInstance(ctx, typedHostComponent, func(*component.Instance) error {
 				return nil
-			}, component.Func("adjust", "", tc.fn))
+			}, component.WithHostFunc("adjust", "", tc.fn))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want substring %q", err, tc.want)
 			}
@@ -119,7 +120,7 @@ func TestMaxHandlesAndNilSafety(t *testing.T) {
 			t.Fatal("expected nil context error")
 		}
 		return nil
-	}, nil, component.MaxHandles(0), component.Func("host", "score", func(context.Context, []component.Value) ([]component.Value, error) {
+	}, nil, component.WithMaxHandles(0), component.WithHostFunc("host", "score", func(context.Context, []component.Value) ([]component.Value, error) {
 		return []component.Value{uint32(1)}, nil
 	}))
 	if err != nil {

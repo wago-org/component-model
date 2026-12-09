@@ -107,7 +107,7 @@ func TestHostImportReceivesActiveCallCancellation(t *testing.T) {
 								return fmt.Errorf("host context value = %v, want preserved instance value", got)
 							}
 							return nil
-						}, component.Func("test:context/host", "wait", fn))
+						}, component.WithHostFunc("test:context/host", "wait", fn))
 					})
 					if err != nil {
 						t.Fatal(err)
@@ -145,7 +145,7 @@ func TestForwardedHostResourceDropsInChild(t *testing.T) {
 			return err
 		},
 			component.WithResourceTag(iface, "token", tag),
-			component.Func(iface, "acquire", acquire),
+			component.WithHostFunc(iface, "acquire", acquire),
 			component.WithHostResourceDtor(tag, func(_ context.Context, rep uint32) error {
 				dropped = append(dropped, rep)
 				return nil
@@ -198,7 +198,7 @@ func testHostImportContextExpiresAfterCallback(t *testing.T, query bool) {
 				return fmt.Errorf("retained context error = %v, want cancellation", err)
 			}
 			return nil
-		}, component.Func("test:context/host", "wait", fn))
+		}, component.WithHostFunc("test:context/host", "wait", fn))
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -231,7 +231,7 @@ func BenchmarkHostImportCallContext(b *testing.B) {
 					}
 					b.StopTimer()
 					return nil
-				}, component.Func("test:context/host", "wait", fn))
+				}, component.WithHostFunc("test:context/host", "wait", fn))
 			})
 			if err != nil {
 				b.Fatal(err)
