@@ -44,7 +44,7 @@ func TestFutureTransfersNestedOwnedResource(t *testing.T) {
 		}, tbl.Func(nil, future), resolve),
 	}
 	err = rt.WithInstance(ctx, ownedFutureWasm, func(in *component.Instance) error {
-		result, err := in.Invoke(ctx, "run")
+		result, err := in.Call(ctx, "run")
 		if err == nil {
 			if !reflect.DeepEqual(result, []component.Value{uint32(42)}) {
 				t.Errorf("run returned %v, want [42]", result)

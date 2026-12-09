@@ -1211,7 +1211,7 @@ func TestCompileCacheCloseIsTerminalAndClearsMetadata(t *testing.T) {
 		len(linking.importNames) != 0 || linking.validationErr != nil || !linking.graph || len(cache.byComp) != 0 {
 		t.Fatalf("prepared cache lookup = %p, %v; decoded cache has %d keys", comp, err, len(cache.byComp))
 	}
-	cache.byComp["component"] = comp
+	cache.byComp[[32]byte{1}] = comp
 	cache.byABI[comp] = map[uint32]*boundExportABI{0: {}}
 	cache.byPlan[comp] = &graphPlan{}
 	if err := cache.Close(context.Background()); err != nil {

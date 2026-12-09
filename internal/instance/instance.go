@@ -143,6 +143,7 @@ type Instance struct {
 	// Call and is held across the full lifetime of a PendingCall. Re-entry in
 	// the same call chain is recognized through syncCallContext.
 	syncCallMu sync.Mutex
+	closed     atomic.Bool
 
 	// --- CallAsync (host-side non-blocking calls, callasync.go) ---
 	amu     sync.Mutex        // guards mailbox, pending, PendingCall.closed, and acond
@@ -1727,20 +1728,20 @@ func buildExportIndex(comp *binary.Component) (map[string]int, error) {
 
 // Call invokes the component-level exported function named exportName with
 // args. Each arg is lowered into core wasm values per its declared parameter
-// type, the underlying core function is called with the flattened arguments,
-// and the raw core results are lifted back into abi.Values per the export's
-// result type.
+// Call invokes a synchronous or asynchronous export and returns its result.
+// Use "interface#member" for an interface function, or CallExport for a
+// zero-allocation lookup. Use CallAsync to control when an asynchronous export
+// resumes.
 func (in *Instance) Call(ctx context.Context, exportName string, args ...abi.Value) ([]abi.Value, error) {
-	be, ok := in.exports[exportName]
-	if !ok {
-		return nil, fmt.Errorf("component/instance: export %q not found", exportName)
+	if in == nil {
+		return nil, fmt.Errorf("component/instance: nil instance")
 	}
-	return in.invoke(ctx, be, exportName, args)
-}
-
-// Invoke calls a synchronous or asynchronous export and returns its result.
-// Use CallAsync to control when an asynchronous export resumes.
-func (in *Instance) Invoke(ctx context.Context, exportName string, args ...abi.Value) ([]abi.Value, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("component/instance: nil context")
+	}
+	if in.closed.Load() {
+		return nil, fmt.Errorf("component/instance: instance is closed")
+	}
 	be, ok := in.exports[exportName]
 	if !ok {
 		return nil, fmt.Errorf("component/instance: export %q not found", exportName)
@@ -1748,14 +1749,23 @@ func (in *Instance) Invoke(ctx context.Context, exportName string, args ...abi.V
 	return in.invokeBound(ctx, be, exportName, args)
 }
 
-// InvokeExport calls a synchronous or asynchronous member of an exported
-// instance and waits for its result. For a nested instance, join its names
-// with "#" in instanceName.
-func (in *Instance) InvokeExport(ctx context.Context, instanceName, memberName string, args ...abi.Value) ([]abi.Value, error) {
-	if entry, ok := in.instanceExports[instanceName][memberName]; ok {
-		return in.invokeBound(ctx, entry.be, entry.name, args)
+// CallSync invokes an export directly on the caller's goroutine without
+// creating a PendingCall for external async completions.
+func (in *Instance) CallSync(ctx context.Context, exportName string, args ...abi.Value) ([]abi.Value, error) {
+	if in == nil {
+		return nil, fmt.Errorf("component/instance: nil instance")
 	}
-	return in.Invoke(ctx, instanceExportKey(instanceName, memberName), args...)
+	if ctx == nil {
+		return nil, fmt.Errorf("component/instance: nil context")
+	}
+	if in.closed.Load() {
+		return nil, fmt.Errorf("component/instance: instance is closed")
+	}
+	be, ok := in.exports[exportName]
+	if !ok {
+		return nil, fmt.Errorf("component/instance: export %q not found", exportName)
+	}
+	return in.invoke(ctx, be, exportName, args)
 }
 
 func (in *Instance) invokeBound(ctx context.Context, be *boundExport, exportName string, args []abi.Value) ([]abi.Value, error) {
@@ -1777,33 +1787,22 @@ func awaitInvocation(ctx context.Context, pending *PendingCall) ([]abi.Value, er
 	return results, err
 }
 
-// CallExport invokes memberName inside the exported instance instanceName.
-//
-// A WIT world that exports an *interface* (rather than a bare function)
-// compiles to a component whose top-level export is instance-typed: the
-// tooling packages the interface's lifted functions into a nested
-// "re-export shim" component and an Instance (section 5) that instantiates
-// it, and the top-level export names that instance -- see
-// resolveInstanceExport in host_import.go. CallExport is how a caller
-// reaches a function inside such an instance, e.g.
-// CallExport(ctx, "component:adder/calc", "add", u32(2), u32(3)).
-//
-// This is sugar for Call(ctx, instanceName+"#"+memberName, args...); both
-// spellings work, since instance members are bound into the same exports
-// map as plain func exports.
+// CallExport invokes a synchronous or asynchronous member of an exported
+// instance and waits for its result. For a nested instance, join its names
+// with "#" in instanceName.
 func (in *Instance) CallExport(ctx context.Context, instanceName, memberName string, args ...abi.Value) ([]abi.Value, error) {
-	// Fast path: two map reads against instanceExports, no string
-	// concatenation -- instanceExportKey's "instance#member" join is a fresh
-	// allocation on every call otherwise, and this is the hot path for every
-	// WIT-exports-an-interface component (see the package doc). Falls back
-	// to the exact same Call(instanceExportKey(...)) this always did when
-	// the pair isn't found there (e.g. a no-import component, whose exports
-	// never carry "#"-joined keys, or a genuinely missing export), so the
-	// not-found error text is byte-identical to before this fast path
-	// existed.
+	if in == nil {
+		return nil, fmt.Errorf("component/instance: nil instance")
+	}
+	if ctx == nil {
+		return nil, fmt.Errorf("component/instance: nil context")
+	}
+	if in.closed.Load() {
+		return nil, fmt.Errorf("component/instance: instance is closed")
+	}
 	if members, ok := in.instanceExports[instanceName]; ok {
 		if entry, ok := members[memberName]; ok {
-			return in.invoke(ctx, entry.be, entry.name, args)
+			return in.invokeBound(ctx, entry.be, entry.name, args)
 		}
 	}
 	return in.Call(ctx, instanceExportKey(instanceName, memberName), args...)
@@ -1853,6 +1852,12 @@ func buildInstanceExportIndex(exports map[string]*boundExport) map[string]map[st
 }
 
 func (in *Instance) invoke(ctx context.Context, be *boundExport, exportName string, args []abi.Value) ([]abi.Value, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("component/instance: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if be.host != nil && be.host.async {
 		pending, err := in.callBoundAsync(ctx, be, exportName, nil, args)
 		if err != nil {
@@ -1869,10 +1874,16 @@ func (in *Instance) invoke(ctx context.Context, be *boundExport, exportName stri
 	if be.home != nil {
 		target = be.home
 	}
+	if target.closed.Load() {
+		return nil, fmt.Errorf("component/instance: instance is closed")
+	}
 	outermost := !syncCallContains(ctx, target)
 	if outermost {
 		target.syncCallMu.Lock()
 		defer target.syncCallMu.Unlock()
+		if target.closed.Load() {
+			return nil, fmt.Errorf("component/instance: instance is closed")
+		}
 		ctx = context.WithValue(ctx, syncCallContextKey{}, &syncCallContext{instance: target, parent: syncCallFrom(ctx)})
 	}
 	// A plain synchronous lift may barge into an instance whose exclusive task
@@ -2101,7 +2112,9 @@ func (in *Instance) invokeEntered(ctx context.Context, be *boundExport, exportNa
 	if be.postReturnFn != nil {
 		// post-return takes the same flat results as params; CallWithStack lets
 		// it reuse rawResults' own buffer (the guest reads params, writes none).
-		if err := in.callPostReturn(ctx, be.postReturnFn, rawResults); err != nil {
+		// Use WithoutCancel so a concurrent caller cancellation right after coreFn
+		// returns does not abort cleanup and poison a healthy instance.
+		if err := in.callPostReturn(context.WithoutCancel(ctx), be.postReturnFn, rawResults); err != nil {
 			putUint64Slice(stackPtr)
 			in.poisoned.Store(true) // guest code actually ran and trapped -- see this func's doc
 			return nil, fmt.Errorf("component/instance: export %q: post-return %q: %w", exportName, be.postReturnFuncName, err)
@@ -2398,9 +2411,21 @@ func (in *Instance) validateLiftedHandleResult(rt binary.TypeDesc, val abi.Value
 // destructor leaves the handle live; a guest-destructor trap poisons the
 // instance. iface/resourceName are retained for diagnostics only.
 func (in *Instance) DropResource(ctx context.Context, iface, resourceName string, handle uint32) error {
+	if in == nil {
+		return fmt.Errorf("component/instance: nil instance")
+	}
+	if ctx == nil {
+		return fmt.Errorf("component/instance: nil context")
+	}
+	if in.closed.Load() {
+		return fmt.Errorf("component/instance: instance is closed")
+	}
 	if !syncCallContains(ctx, in) {
 		in.syncCallMu.Lock()
 		defer in.syncCallMu.Unlock()
+		if in.closed.Load() {
+			return fmt.Errorf("component/instance: instance is closed")
+		}
 		ctx = context.WithValue(ctx, syncCallContextKey{}, &syncCallContext{instance: in, parent: syncCallFrom(ctx)})
 	}
 	_, _, guestDtor, err := in.resources.dropOwnedWithDtor(ctx, handle)
@@ -2414,9 +2439,22 @@ func (in *Instance) DropResource(ctx context.Context, iface, resourceName string
 }
 
 // Close releases every module instantiated for this component (in reverse
-// order of instantiation). It does not close the Runtime passed to
-// Instantiate, which the caller owns.
+// order of instantiation). It is idempotent and does not close the Runtime
+// passed to Instantiate, which the caller owns.
 func (in *Instance) Close(ctx context.Context) error {
+	if in == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if syncCallContains(ctx, in) {
+		return fmt.Errorf("component/instance: cannot close instance from inside its own host call")
+	}
+	if in.closed.Swap(true) {
+		return nil
+	}
+	var closeErr error
 	var p *PendingCall
 	if in.sched != nil {
 		in.sched.callMu.Lock()
@@ -2431,7 +2469,7 @@ func (in *Instance) Close(ctx context.Context) error {
 	in.amu.Unlock()
 	if p != nil {
 		if err := p.Cancel(ctx); err != nil {
-			return err
+			closeErr = errors.Join(closeErr, err)
 		}
 		if p.in != in {
 			// Done may be published before the driver has finished reaping
@@ -2442,55 +2480,52 @@ func (in *Instance) Close(ctx context.Context) error {
 	}
 	in.syncCallMu.Lock()
 	defer in.syncCallMu.Unlock()
-	// Reap every parked goroutine (stackful task or promoted callback-task
-	// segment) in the shared scheduler BEFORE closing core modules
-	// (docs/component-model-async-stackful-design.md §8, Feature 1
-	// docs/component-model-async-final3-fable.md §1.5): aborting a parked
-	// task unwinds guest frames still inside the engine, which needs the
-	// core modules to still be alive. sched is shared per composition tree,
-	// so whichever Close in the tree runs first reaps all of them; later
-	// calls (subInstances' own Close, below) find nothing left to reap.
 	if in.sched != nil {
 		in.reapParkedGoroutines()
 	}
 	if reproAssertThreads {
 		in.assertThreadsQuiescent("Close/after-reap")
 	}
-	var firstErr error
 	if in.resources != nil {
 		if err := in.resources.close(ctx); err != nil {
-			firstErr = err
+			closeErr = errors.Join(closeErr, err)
 		}
 	}
 	// Component adapters deliberately break circular dependencies with shared
 	// tables and host funcrefs. Close every core instance owned here first so
 	// those cycles detach, then release host funcref owners and compiled modules.
-	for i := len(in.closers) - 1; i >= 0; i-- {
-		if err := api.CloseModuleInstance(ctx, in.closers[i]); err != nil && firstErr == nil {
-			firstErr = err
+	closers := in.closers
+	in.closers = nil
+	for i := len(closers) - 1; i >= 0; i-- {
+		if err := api.CloseModuleInstance(ctx, closers[i]); err != nil {
+			closeErr = errors.Join(closeErr, err)
 		}
 	}
-	for i := len(in.closers) - 1; i >= 0; i-- {
-		if err := api.WaitModuleInstance(ctx, in.closers[i]); err != nil && firstErr == nil {
-			firstErr = err
+	for i := len(closers) - 1; i >= 0; i-- {
+		if err := api.WaitModuleInstance(ctx, closers[i]); err != nil {
+			closeErr = errors.Join(closeErr, err)
 		}
 	}
-	for i := len(in.closers) - 1; i >= 0; i-- {
-		if err := in.closers[i].Close(ctx); err != nil && firstErr == nil {
-			firstErr = err
+	for i := len(closers) - 1; i >= 0; i-- {
+		if err := closers[i].Close(ctx); err != nil {
+			closeErr = errors.Join(closeErr, err)
 		}
 	}
-	for _, sub := range in.subInstances {
-		if err := sub.Close(ctx); err != nil && firstErr == nil {
-			firstErr = err
+	subInstances := in.subInstances
+	in.subInstances = nil
+	for _, sub := range subInstances {
+		if err := sub.Close(ctx); err != nil {
+			closeErr = errors.Join(closeErr, err)
 		}
 	}
-	if in.ownedCompileCache != nil {
-		if err := in.ownedCompileCache.Close(ctx); err != nil {
-			firstErr = errors.Join(firstErr, err)
+	cache := in.ownedCompileCache
+	in.ownedCompileCache = nil
+	if cache != nil {
+		if err := cache.Close(ctx); err != nil {
+			closeErr = errors.Join(closeErr, err)
 		}
 	}
-	return firstErr
+	return closeErr
 }
 
 // memoryBytes returns a fresh view because guest code may grow the memory.

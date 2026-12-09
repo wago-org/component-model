@@ -29,11 +29,11 @@ func TestLoweringLocalLiftTrapsOnCall(t *testing.T) {
 			}
 			defer rt.Close()
 			err = rt.WithInstance(ctx, fixture.wasm, func(in *component.Instance) error {
-				got, err := in.Invoke(ctx, "ping")
+				got, err := in.Call(ctx, "ping")
 				if err != nil || len(got) != 1 || got[0] != uint32(7) {
 					return fmt.Errorf("ping = %v, %v; want [7]", got, err)
 				}
-				_, err = in.Invoke(ctx, "run")
+				_, err = in.Call(ctx, "run")
 				if err == nil || !strings.Contains(err.Error(), "cannot enter component instance") {
 					return fmt.Errorf("run error = %v; want re-entry trap", err)
 				}

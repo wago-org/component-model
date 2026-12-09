@@ -24,7 +24,7 @@ func TestGuestReturnsNestedStream(t *testing.T) {
 	for _, name := range []string{"pair", "async-pair"} {
 		t.Run(name, func(t *testing.T) {
 			err := rt.WithInstance(ctx, guestNestedAsyncResult, func(in *component.Instance) error {
-				results, err := in.Invoke(ctx, name)
+				results, err := in.Call(ctx, name)
 				if err != nil {
 					return err
 				}
@@ -66,7 +66,7 @@ func TestGuestReturnsNestedStream(t *testing.T) {
 	} {
 		t.Run(test.export, func(t *testing.T) {
 			err := rt.WithInstance(ctx, guestNestedAsyncResult, func(in *component.Instance) error {
-				_, err := in.Invoke(ctx, test.export)
+				_, err := in.Call(ctx, test.export)
 				return err
 			})
 			if err == nil || !strings.Contains(err.Error(), test.message) {

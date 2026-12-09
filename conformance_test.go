@@ -121,7 +121,7 @@ func TestAsyncRuntimeConformanceRegressions(t *testing.T) {
 		"async__during-sync-call-no-sibling-resume__0000__L16":                 true,
 	}
 	manifest := readConformanceManifest(t, "testdata/conformance/manifest.json")
-	limits := component.CoreLimits{Instances: 1024, MemoryBytes: 1 << 40}
+	limits := testCoreLimits{Instances: 1024, MemoryBytes: 1 << 40}
 	rt, components := loadServiceWithLimits(t, nil, limits)
 	defer rt.Close()
 	found := 0
@@ -166,7 +166,7 @@ func runComponentModelConformance(t *testing.T, fixtureRoot string, include func
 	// memory32 maximum. Give this test-only runtime enough reservation authority
 	// to test semantics rather than the production policy limit; declarations do
 	// not allocate physical memory. NewRuntime's shipped default remains 20 GiB.
-	limits := component.CoreLimits{Instances: 1024, MemoryBytes: 1 << 40}
+	limits := testCoreLimits{Instances: 1024, MemoryBytes: 1 << 40}
 	runtime, components := loadServiceWithLimits(t, nil, limits)
 	defer runtime.Close()
 
@@ -320,12 +320,11 @@ func TestHostResourceEqualityAcceptsSharedIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runtime, components := loadServiceWithLimits(t, nil, component.CoreLimits{})
+	runtime, components := loadServiceWithLimits(t, nil, testCoreLimits{})
 	defer runtime.Close()
 	if err := components.With(func(service component.Service) error {
 		base := component.WithResourceTag("I1", "r", 1001)
 		for _, opts := range [][]component.Option{{base}, {base, component.WithResourceTag("I2", "r", 1001)}} {
-			opts = append(opts, component.WithStrictHostImports())
 			if err := service.WithInstance(context.Background(), wasm, func(*component.Instance) error { return nil }, opts...); err != nil {
 				return err
 			}
@@ -349,18 +348,16 @@ func runConformanceInstance(t *testing.T, service component.Service, fixtureRoot
 		t.Fatalf("configure registered core modules: %v", err)
 	}
 	if testCase.ID == "async__task-builtins__0017__L396" {
-		opts = append(opts, component.WithImport("host", "return-hi",
-			func(context.Context, []component.Value) ([]component.Value, error) {
-				return []component.Value{"hi"}, nil
-			}, nil, []component.TypeDesc{component.Primitive("string")}))
+		opts = append(opts, component.Func("host", "return-hi", func() string { return "hi" }))
 	}
+	opts = append([]component.Option{component.AllowUnboundImports()}, opts...)
 	opts = append(opts, conformanceCancelHostOptions(t, testCase.ID)...)
 	opts = append(opts, conformanceResourceHostOptions(testCase.ID)...)
 	opts = append(opts, conformanceStrictHostOptions(testCase.ID)...)
 	opts = append(opts, conformanceInstanceHostOptions(testCase.ID)...)
 	err = service.WithInstance(ctx, wasm, func(instance *component.Instance) error {
 		if testCase.ID == "adapter__0003__L77" {
-			results, err := instance.Invoke(ctx, "f")
+			results, err := instance.Call(ctx, "f")
 			if err != nil {
 				return err
 			}
@@ -392,14 +389,14 @@ func TestExplicitThreadCanResolveAfterImplicitExit(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	rt, err := component.NewRuntimeWithLimits(ctx, component.CoreLimits{MemoryBytes: 1 << 40})
+	rt, err := component.NewRuntime(ctx, component.WithMaxMemory(1<<40))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rt.Close()
 	err = rt.WithInstance(ctx, wasm, func(in *component.Instance) error {
 		for _, name := range []string{"explicit-thread-calls-return-stackful", "explicit-thread-calls-return-stackless", "explicit-thread-suspends-sync"} {
-			results, err := in.Invoke(ctx, name)
+			results, err := in.Call(ctx, name)
 			if err != nil {
 				return fmt.Errorf("%s: %w", name, err)
 			}
@@ -430,9 +427,9 @@ func TestWasmtimeSubtaskUsesCallerHandleLimit(t *testing.T) {
 		return table.SetLimit(0)
 	})
 	err = rt.WithInstance(ctx, wasm, func(in *component.Instance) error {
-		_, err := in.Invoke(ctx, "run")
+		_, err := in.Call(ctx, "run")
 		return err
-	}, component.WithStrictHostImports(), limit)
+	}, limit)
 	if err == nil || !strings.Contains(err.Error(), "handle table capacity exceeded") {
 		t.Fatalf("run with no free handles = %v, want capacity trap", err)
 	}
@@ -453,13 +450,11 @@ func conformanceInstanceHostOptions(id string) []component.Option {
 		iface, value = "host-return-two", 2
 	case "async__cancel-starting-subtask-does-not-leak__0000__L9":
 		return []component.Option{
-			component.WithStrictHostImports(),
 			conformanceHandleLimitImport((*component.HandleTable).SetLimit),
 		}
 	case "async__lower__0000__L4":
 		return []component.Option{
-			component.WithStrictHostImports(),
-			component.WithDeclaredAsyncImport("host-echo-u32", "", func(_ context.Context, args []component.Value, call *component.AsyncCall) error {
+			component.Func("host-echo-u32", "", func(_ context.Context, args []component.Value, call *component.AsyncCall) error {
 				return call.Resolve(args)
 			}),
 		}
@@ -468,13 +463,12 @@ func conformanceInstanceHostOptions(id string) []component.Option {
 	case "instance__0010__L191":
 		iface, member, value = "host#nested", "return-four", 4
 	case "instance__0011__L216", "instance__0012__L224":
-		return []component.Option{component.WithStrictHostImports(), component.WithCoreModule("host", "simple-module", conformanceSimpleCoreModule)}
+		return []component.Option{component.CoreModule("host", "simple-module", conformanceSimpleCoreModule)}
 	default:
 		return nil
 	}
 	return []component.Option{
-		component.WithStrictHostImports(),
-		component.WithDeclaredImport(iface, member, func(context.Context, []component.Value) ([]component.Value, error) {
+		component.Func(iface, member, func(context.Context, []component.Value) ([]component.Value, error) {
 			return []component.Value{value}, nil
 		}),
 	}
@@ -500,13 +494,10 @@ func conformanceStrictHostOptions(id string) []component.Option {
 			iface, name, result = "host", "return-three", 3
 		}
 		return []component.Option{
-			component.WithStrictHostImports(),
-			component.WithImport(iface, name, func(context.Context, []component.Value) ([]component.Value, error) {
-				return []component.Value{result}, nil
-			}, nil, []component.TypeDesc{component.Primitive("u32")}),
+			component.Func(iface, name, func() uint32 { return result }),
 		}
 	case "linking__0005__L16", "resources__0006__L166", "import__0002__L15", "resources__0012__L220":
-		return []component.Option{component.WithStrictHostImports()}
+		return nil
 	default:
 		return nil
 	}
@@ -520,9 +511,6 @@ func conformanceResourceHostOptions(id string) []component.Option {
 		return nil
 	}
 	const tag uint32 = 1001
-	u32 := component.Primitive("u32")
-	own := component.OwnDesc{ResourceType: tag}
-	borrow := component.BorrowDesc{ResourceType: tag}
 	assertRep := func(_ context.Context, args []component.Value) ([]component.Value, error) {
 		if args[0] != args[1] {
 			return nil, fmt.Errorf("resource representation = %v, want %v", args[0], args[1])
@@ -532,28 +520,22 @@ func conformanceResourceHostOptions(id string) []component.Option {
 	accept := func(context.Context, []component.Value) ([]component.Value, error) { return nil, nil }
 	var drops, lastDrop uint32
 	return []component.Option{
-		component.WithResourceTag("host", "resource1", tag),
-		component.WithHostResourceDtor(tag, func(_ context.Context, rep uint32) error {
-			drops++
-			lastDrop = rep
-			return nil
-		}),
-		component.WithImport("host", "[constructor]resource1",
-			func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		component.Interface("host").
+			Resource("resource1", tag, func(_ context.Context, rep uint32) error {
+				drops++
+				lastDrop = rep
+				return nil
+			}).
+			Func("[constructor]resource1", func(_ context.Context, args []component.Value) ([]component.Value, error) {
 				return args, nil
-			}, []component.TypeDesc{u32}, []component.TypeDesc{own}),
-		component.WithImport("host", "[static]resource1.assert", assertRep, []component.TypeDesc{own, u32}, nil),
-		component.WithImport("host", "[static]resource1.last-drop",
-			func(context.Context, []component.Value) ([]component.Value, error) {
-				return []component.Value{lastDrop}, nil
-			}, nil, []component.TypeDesc{u32}),
-		component.WithImport("host", "[static]resource1.drops",
-			func(context.Context, []component.Value) ([]component.Value, error) {
-				return []component.Value{drops}, nil
-			}, nil, []component.TypeDesc{u32}),
-		component.WithImport("host", "[method]resource1.simple", assertRep, []component.TypeDesc{borrow, u32}, nil),
-		component.WithImport("host", "[method]resource1.take-borrow", accept, []component.TypeDesc{borrow, borrow}, nil),
-		component.WithImport("host", "[method]resource1.take-own", accept, []component.TypeDesc{borrow, own}, nil),
+			}).
+			Func("[static]resource1.assert", assertRep).
+			Func("[static]resource1.last-drop", func() uint32 { return lastDrop }).
+			Func("[static]resource1.drops", func() uint32 { return drops }).
+			Func("[method]resource1.simple", assertRep).
+			Func("[method]resource1.take-borrow", accept).
+			Func("[method]resource1.take-own", accept).
+			Build(),
 	}
 }
 
@@ -582,26 +564,24 @@ func conformanceCancelHostOptions(t *testing.T, id string) []component.Option {
 		})
 	}
 
-	u32 := component.Primitive("u32")
 	switch id {
 	case "async__cancel-host__0000__L7":
 		const tag uint32 = 1000
 		return []component.Option{
 			component.WithResourceTag("host", "resource1", tag),
-			component.WithImport("host", "[constructor]resource1",
-				func(_ context.Context, args []component.Value) ([]component.Value, error) { return args, nil },
-				[]component.TypeDesc{u32}, []component.TypeDesc{component.OwnDesc{ResourceType: tag}}),
-			component.WithAsyncImport("host", "[method]resource1.never-return",
+			component.Func("host", "[constructor]resource1",
+				func(_ context.Context, args []component.Value) ([]component.Value, error) { return args, nil }),
+			component.Func("host", "[method]resource1.never-return",
 				func(_ context.Context, args []component.Value, call *component.AsyncCall) error {
 					if args[0] != uint32(100) {
 						return fmt.Errorf("borrowed host resource = %v, want 100", args[0])
 					}
 					cancel(call)
 					return nil
-				}, []component.TypeDesc{component.BorrowDesc{ResourceType: tag}}, nil),
+				}),
 		}
 	case "async__cancel-host__0002__L85", "async__cancel-host__0004__L172", "async__cancel-host__0008__L389":
-		return []component.Option{component.WithDeclaredImportModes("host", "return-two-slowly",
+		return []component.Option{component.AsyncFunc("host", "return-two-slowly",
 			func(context.Context, []component.Value) ([]component.Value, error) {
 				return []component.Value{int32(2)}, nil
 			}, func(_ context.Context, _ []component.Value, call *component.AsyncCall) error {
@@ -609,11 +589,11 @@ func conformanceCancelHostOptions(t *testing.T, id string) []component.Option {
 				return nil
 			})}
 	case "async__cancel-host__0006__L264":
-		return []component.Option{component.WithAsyncImport("host", "echo-slowly",
+		return []component.Option{component.Func("host", "echo-slowly",
 			func(_ context.Context, args []component.Value, call *component.AsyncCall) error {
 				deferred(call, args[0])
 				return nil
-			}, []component.TypeDesc{u32}, []component.TypeDesc{u32})}
+			})}
 	default:
 		return nil
 	}
@@ -659,7 +639,7 @@ func conformanceCoreModuleOptions(fixtureRoot string, wasm []byte, registrations
 				return nil, err
 			}
 			if ok {
-				opts = append(opts, component.WithCoreModule(imported.Name, moduleName, moduleBytes))
+				opts = append(opts, component.CoreModule(imported.Name, moduleName, moduleBytes))
 			}
 		}
 	}
@@ -758,7 +738,7 @@ func checkConformanceAction(ctx context.Context, decoded *binary.Component, inst
 	if err != nil {
 		return fmt.Errorf("arguments: %w", err)
 	}
-	got, callErr := instance.Call(ctx, action.Export, args...)
+	got, callErr := instance.CallSync(ctx, action.Export, args...)
 	switch action.Kind {
 	case "invoke":
 		return errorWithContext(callErr, "invoke")

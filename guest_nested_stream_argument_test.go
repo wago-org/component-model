@@ -36,7 +36,7 @@ func TestGuestAcceptsNestedStreamArgument(t *testing.T) {
 				}
 				want += 15
 			}
-			result, err := in.Invoke(ctx, name, args...)
+			result, err := in.Call(ctx, name, args...)
 			if err != nil {
 				return err
 			}

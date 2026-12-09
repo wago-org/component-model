@@ -13,6 +13,7 @@ type ImportKind string
 const (
 	ImportCoreModule ImportKind = "core module"
 	ImportFunction   ImportKind = "function"
+	ImportValue      ImportKind = "value"
 	ImportType       ImportKind = "type"
 	ImportComponent  ImportKind = "component"
 	ImportInstance   ImportKind = "instance"
@@ -21,9 +22,17 @@ const (
 var importKinds = [...]ImportKind{
 	0x00: ImportCoreModule,
 	0x01: ImportFunction,
+	0x02: ImportValue,
 	0x03: ImportType,
 	0x04: ImportComponent,
 	0x05: ImportInstance,
+}
+
+func importKindOf(sort byte) ImportKind {
+	if int(sort) < len(importKinds) {
+		return importKinds[sort]
+	}
+	return ""
 }
 
 // Import describes one top-level import. Use Name when registering a host
@@ -53,7 +62,7 @@ func componentImports(imports []binary.Import) []Import {
 	result := make([]Import, len(imports))
 	for i, item := range imports {
 		result[i] = Import{
-			Name: item.Name, Kind: importKinds[item.ExternType], Implements: item.Implements,
+			Name: item.Name, Kind: importKindOf(item.ExternType), Implements: item.Implements,
 			VersionSuffix: item.VersionSuffix, ExternalID: copyExternalID(item.ExternalID),
 		}
 	}
@@ -97,7 +106,7 @@ func importMembers(desc binary.InstanceDesc) []ImportMember {
 		members = append(members, ImportMember{Name: name, Kind: ImportCoreModule})
 	}
 	for name, sort := range desc.OtherExports {
-		members = append(members, ImportMember{Name: name, Kind: importKinds[sort]})
+		members = append(members, ImportMember{Name: name, Kind: importKindOf(sort)})
 	}
 	slices.SortFunc(members, func(a, b ImportMember) int { return strings.Compare(a.Name, b.Name) })
 	return members

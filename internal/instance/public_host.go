@@ -2,6 +2,7 @@ package instance
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -47,8 +48,55 @@ func WithDeclaredImportModes(iface, name string, syncFn HostFunc, asyncFn AsyncH
 }
 
 // WithStrictHostImports requires the component's host bindings before linking.
+// This is the default; use WithAllowUnboundImports to opt out.
 func WithStrictHostImports() Option {
 	return func(c *config) { c.strictHostImports = true }
+}
+
+// WithAllowUnboundImports permits instantiating components with unbound host
+// imports. Unbound lowers trap only if the guest calls them.
+func WithAllowUnboundImports() Option {
+	return func(c *config) { c.strictHostImports = false }
+}
+
+// WithMaxHandles caps the number of live resource, stream, future, and subtask
+// handles in one component instance. Zero prevents handle allocation.
+func WithMaxHandles(max uint32) Option {
+	return func(c *config) {
+		if max > maxHandleTableEntries {
+			if c.registrationErr == nil {
+				c.registrationErr = fmt.Errorf("component: handle table limit %d exceeds %d", max, maxHandleTableEntries)
+			}
+			return
+		}
+		c.maxHandlesSet = true
+		c.maxHandles = max
+	}
+}
+
+// WithRegistrationError records a host registration error to be reported at
+// instantiation time.
+func WithRegistrationError(err error) Option {
+	if err == nil {
+		return nil
+	}
+	return func(c *config) {
+		if c.registrationErr == nil {
+			c.registrationErr = err
+		}
+	}
+}
+
+// WithOptions bundles multiple options into a single Option.
+func WithOptions(opts ...Option) Option {
+	copied := append([]Option(nil), opts...)
+	return func(c *config) {
+		for _, opt := range copied {
+			if opt != nil {
+				opt(c)
+			}
+		}
+	}
 }
 
 // WithImportCustom registers fn as the host implementation of iface/name
@@ -116,6 +164,9 @@ func WithHostState(key, value any) Option {
 // WithHostStateFactory creates and attaches a fresh opaque value each time the
 // option is applied by Instantiate or NewHarness.
 func WithHostStateFactory(key any, newState func() any) Option {
+	if newState == nil {
+		return nil
+	}
 	return func(c *config) {
 		if c.hostState == nil {
 			c.hostState = map[any]any{}
@@ -128,9 +179,14 @@ func WithHostStateFactory(key any, newState func() any) Option {
 // instantiation. Stateful hosts can ensure imports, resource hooks,
 // destructors, and HostState all close over the same new object.
 func WithOptionsFactory(newOptions func() []Option) Option {
+	if newOptions == nil {
+		return nil
+	}
 	return func(c *config) {
 		for _, opt := range newOptions() {
-			opt(c)
+			if opt != nil {
+				opt(c)
+			}
 		}
 	}
 }
@@ -147,6 +203,9 @@ func WithInterfaceOptions(prefix string, newOptions func() []Option) Option {
 }
 
 func WithMatchingInterfaceOptions(matches func(string) bool, newOptions func() []Option) Option {
+	if matches == nil || newOptions == nil {
+		return nil
+	}
 	return func(c *config) {
 		c.interfaceOptions = append(c.interfaceOptions, interfaceOptionFactory{matches, newOptions})
 	}
@@ -163,7 +222,9 @@ func (c *config) applyInterfaceOptions(comp *binary.Component, importNames []str
 		}
 		if matched {
 			for _, opt := range gate.options() {
-				opt(c)
+				if opt != nil {
+					opt(c)
+				}
 			}
 		}
 	}

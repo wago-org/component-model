@@ -37,25 +37,24 @@ func TestHostInterfaceReexports(t *testing.T) {
 	const tag, rep = uint32(1201), uint32(77)
 	calls := 0
 	options := []component.Option{
-		component.WithStrictHostImports(),
 		component.WithResourceTag("host", "item", tag),
-		component.WithDeclaredInstanceImport("host", "make", func(call component.HostCall, _ []component.Value) ([]component.Value, error) {
+		component.Func("host", "make", func(call component.HostCall, _ []component.Value) ([]component.Value, error) {
 			if call.Instance == nil {
 				return nil, fmt.Errorf("missing callback instance")
 			}
 			return []component.Value{rep}, nil
 		}),
-		component.WithDeclaredImport("host", "inspect", func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		component.Func("host", "inspect", func(_ context.Context, args []component.Value) ([]component.Value, error) {
 			return args, nil
 		}),
-		component.WithDeclaredImport("host", "increment", func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		component.Func("host", "increment", func(_ context.Context, args []component.Value) ([]component.Value, error) {
 			calls++
 			return []component.Value{args[0].(uint32) + 1}, nil
 		}),
-		component.WithDeclaredImport("external", "", func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		component.Func("external", "", func(_ context.Context, args []component.Value) ([]component.Value, error) {
 			return []component.Value{args[0].(uint32) + 1}, nil
 		}),
-		component.WithDeclaredImport("host#text", "join", func(_ context.Context, args []component.Value) ([]component.Value, error) {
+		component.Func("host#text", "join", func(_ context.Context, args []component.Value) ([]component.Value, error) {
 			return []component.Value{args[0].(string) + args[1].(string)}, nil
 		}),
 	}
@@ -66,12 +65,12 @@ func TestHostInterfaceReexports(t *testing.T) {
 			return fmt.Errorf("api missing from %v", in.InstanceExports())
 		}
 		for _, name := range []string{"direct", "increment", "api#increment"} {
-			result, err := in.Invoke(ctx, name, uint32(41))
+			result, err := in.Call(ctx, name, uint32(41))
 			if err != nil || !reflect.DeepEqual(result, []component.Value{uint32(42)}) {
 				return fmt.Errorf("%s result = %v, error = %v", name, result, err)
 			}
 		}
-		if _, err := in.Invoke(ctx, "api#increment", "wrong type"); err == nil || !strings.Contains(err.Error(), "param 0") || calls != 2 {
+		if _, err := in.Call(ctx, "api#increment", "wrong type"); err == nil || !strings.Contains(err.Error(), "param 0") || calls != 2 {
 			return fmt.Errorf("invalid argument returned %v, with %d callbacks", err, calls)
 		}
 		text := strings.Repeat("é", 64)
@@ -87,10 +86,10 @@ func TestHostInterfaceReexports(t *testing.T) {
 		if !ok {
 			return fmt.Errorf("resource returned unexpected handle %v", made[0])
 		}
-		if _, err := in.InvokeExport(ctx, "api", "missing"); err == nil || !strings.Contains(err.Error(), "api#missing") {
+		if _, err := in.CallExport(ctx, "api", "missing"); err == nil || !strings.Contains(err.Error(), "api#missing") {
 			return fmt.Errorf("missing interface member: %v", err)
 		}
-		inspected, err := in.InvokeExport(ctx, "api", "inspect", handle)
+		inspected, err := in.CallExport(ctx, "api", "inspect", handle)
 		if err != nil || !reflect.DeepEqual(inspected, []component.Value{rep}) {
 			return fmt.Errorf("borrow result = %v, error = %v", inspected, err)
 		}
@@ -99,7 +98,7 @@ func TestHostInterfaceReexports(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := instance.Invoke(ctx, "api#increment", uint32(41)); err == nil || calls != 2 {
+	if _, err := instance.Call(ctx, "api#increment", uint32(41)); err == nil || calls != 2 {
 		t.Fatalf("closed instance returned %v with %d callbacks", err, calls)
 	}
 }
@@ -115,7 +114,7 @@ func TestAsyncHostInterfaceReexports(t *testing.T) {
 
 	const tag = uint32(1202)
 	var external *component.AsyncCall
-	option := component.WithDeclaredAsyncImport("host", "read", func(_ context.Context, args []component.Value, call *component.AsyncCall) error {
+	option := component.Func("host", "read", func(_ context.Context, args []component.Value, call *component.AsyncCall) error {
 		switch args[0].(uint32) {
 		case 1:
 			return call.Resolve(args)
@@ -129,7 +128,7 @@ func TestAsyncHostInterfaceReexports(t *testing.T) {
 	err = rt.WithInstance(ctx, asyncHostReexports, func(in *component.Instance) error {
 		for _, rep := range []uint32{1, 2} {
 			handle := in.Resources().NewOwn(tag, rep)
-			result, err := in.InvokeExport(ctx, "api", "read", handle)
+			result, err := in.CallExport(ctx, "api", "read", handle)
 			if err != nil || !reflect.DeepEqual(result, []component.Value{rep}) {
 				return fmt.Errorf("invoke rep %d = %v, error = %v", rep, result, err)
 			}
@@ -174,7 +173,7 @@ func TestAsyncHostInterfaceReexports(t *testing.T) {
 			return fmt.Errorf("cancelled callback accepted a late result")
 		}
 		return in.Resources().Drop(tag, handle)
-	}, component.WithStrictHostImports(), component.WithResourceTag("host", "item", tag), option)
+	}, component.WithResourceTag("host", "item", tag), option)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,7 +189,7 @@ func TestAsyncHostInterfaceReexportsThroughComposition(t *testing.T) {
 	defer rt.Close()
 
 	var calledIn *component.Instance
-	option := component.WithDeclaredAsyncImport("host", "double", func(ctx context.Context, args []component.Value, call *component.AsyncCall) error {
+	option := component.Func("host", "double", func(ctx context.Context, args []component.Value, call *component.AsyncCall) error {
 		calledIn = call.HostCall(ctx).Instance
 		return call.Resolve([]component.Value{2 * args[0].(uint32)})
 	})
@@ -206,7 +205,7 @@ func TestAsyncHostInterfaceReexportsThroughComposition(t *testing.T) {
 			}
 			finish(nil)
 		}, uint32(21))
-	}, component.WithStrictHostImports(), option)
+	}, option)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,12 +221,12 @@ func TestHostFuncAsync(t *testing.T) {
 				}
 				return []component.Value{value}, nil
 			})
-			return component.WithDeclaredAsyncImport("host", "double", adapter.Async())
+			return component.Func("host", "double", adapter.Async())
 		})
 	})
 	t.Run("typed", func(t *testing.T) {
 		testAsyncHostFunction(t, func(fn func(context.Context, uint32) (uint32, error)) component.Option {
-			return component.WithHostFunction("host", "double", fn)
+			return component.Func("host", "double", fn)
 		})
 	})
 }
@@ -263,7 +262,7 @@ func testAsyncHostFunction(t *testing.T, register func(func(context.Context, uin
 			})
 			err := rt.WithInstance(ctx, loweredAsyncHostReexports, func(in *component.Instance) error {
 				if mode == "inline" {
-					value, err := component.OneResult[uint32](in.Invoke(ctx, "run", uint32(21)))
+					value, err := component.Call[uint32](ctx, in, "run", uint32(21))
 					if value != 42 || err != nil {
 						return fmt.Errorf("inline call returned %v, %v, want 42", value, err)
 					}
@@ -308,7 +307,7 @@ func testAsyncHostFunction(t *testing.T, register func(func(context.Context, uin
 					}
 				}
 				return nil
-			}, component.WithStrictHostImports(), option)
+			}, option)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -335,7 +334,7 @@ func TestPendingCallSeparatesInvocationAndWaitCancellation(t *testing.T) {
 	defer rt.Close()
 
 	var external *component.AsyncCall
-	option := component.WithDeclaredAsyncImport("host", "double", func(_ context.Context, _ []component.Value, call *component.AsyncCall) error {
+	option := component.Func("host", "double", func(_ context.Context, _ []component.Value, call *component.AsyncCall) error {
 		external = call
 		return nil
 	})
@@ -374,7 +373,7 @@ func TestPendingCallSeparatesInvocationAndWaitCancellation(t *testing.T) {
 			return fmt.Errorf("cancelled invocation accepted a late completion")
 		}
 		return nil
-	}, component.WithStrictHostImports(), option)
+	}, option)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +389,7 @@ func TestAsyncHostCallKeepsItsOriginalScheduler(t *testing.T) {
 	defer rt.Close()
 
 	var current *component.AsyncCall
-	option := component.WithDeclaredAsyncImport("host", "double", func(_ context.Context, _ []component.Value, call *component.AsyncCall) error {
+	option := component.Func("host", "double", func(_ context.Context, _ []component.Value, call *component.AsyncCall) error {
 		current = call
 		return nil
 	})
@@ -415,7 +414,7 @@ func TestAsyncHostCallKeepsItsOriginalScheduler(t *testing.T) {
 			previous = current
 		}
 		return nil
-	}, component.WithStrictHostImports(), option)
+	}, option)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -431,7 +430,7 @@ func TestAsyncHostInterfaceReexportsLoweredBySibling(t *testing.T) {
 	defer rt.Close()
 	var owners []*component.Instance
 	var external *component.AsyncCall
-	option := component.WithDeclaredAsyncImport("host", "double", func(ctx context.Context, args []component.Value, call *component.AsyncCall) error {
+	option := component.Func("host", "double", func(ctx context.Context, args []component.Value, call *component.AsyncCall) error {
 		owners = append(owners, call.HostCall(ctx).Instance)
 		value := args[0].(uint32)
 		if value == 22 {
@@ -442,7 +441,7 @@ func TestAsyncHostInterfaceReexportsLoweredBySibling(t *testing.T) {
 	})
 	err = rt.WithInstance(ctx, loweredAsyncHostReexports, func(in *component.Instance) error {
 		for _, name := range []string{"api#double", "run"} {
-			values, err := in.Invoke(ctx, name, uint32(21))
+			values, err := in.Call(ctx, name, uint32(21))
 			if err != nil || !reflect.DeepEqual(values, []component.Value{uint32(42)}) {
 				return fmt.Errorf("%s returned %v, %v, want [42]", name, values, err)
 			}
@@ -466,7 +465,7 @@ func TestAsyncHostInterfaceReexportsLoweredBySibling(t *testing.T) {
 			return fmt.Errorf("the lowering lost the host import's owning instance")
 		}
 		return nil
-	}, component.WithStrictHostImports(), option)
+	}, option)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,7 +487,7 @@ func TestAsyncHostResourceReexportsDroppedBySibling(t *testing.T) {
 	var dropped []uint32
 	err = rt.WithInstance(ctx, asyncHostResourceReexports, func(in *component.Instance) error {
 		for i, name := range []string{"run", "run-inline", "run-grouped"} {
-			if _, err := in.Invoke(ctx, name); err != nil {
+			if _, err := in.Call(ctx, name); err != nil {
 				return err
 			}
 			if len(dropped) != i+1 || dropped[i] != rep {
@@ -496,10 +495,10 @@ func TestAsyncHostResourceReexportsDroppedBySibling(t *testing.T) {
 			}
 		}
 		return nil
-	}, component.WithStrictHostImports(),
+	},
 		component.WithResourceTag("host", "item", tag),
 		component.WithHostState(stateKey{}, rep),
-		component.WithDeclaredAsyncImport("host", "make", func(ctx context.Context, _ []component.Value, call *component.AsyncCall) error {
+		component.Func("host", "make", func(ctx context.Context, _ []component.Value, call *component.AsyncCall) error {
 			if state := call.HostCall(ctx).Instance.HostState(stateKey{}); state != rep {
 				return fmt.Errorf("host state = %v, want %d", state, rep)
 			}
@@ -533,17 +532,17 @@ func TestForwardedHostResourceTypeArgument(t *testing.T) {
 	type stateKey struct{}
 	var dropped []uint32
 	err = rt.WithInstance(ctx, hostResourceTypeArgument, func(in *component.Instance) error {
-		if _, err := in.Invoke(ctx, "run"); err != nil {
+		if _, err := in.Call(ctx, "run"); err != nil {
 			return err
 		}
 		if !reflect.DeepEqual(dropped, []uint32{rep}) {
 			return fmt.Errorf("guest drop called destructors with %v, want [%d]", dropped, rep)
 		}
 		return nil
-	}, component.WithStrictHostImports(),
+	},
 		component.WithResourceTag("host", "item", tag),
 		component.WithHostState(stateKey{}, rep),
-		component.WithDeclaredInstanceImport("host", "make", func(call component.HostCall, _ []component.Value) ([]component.Value, error) {
+		component.Func("host", "make", func(call component.HostCall, _ []component.Value) ([]component.Value, error) {
 			if state := call.Instance.HostState(stateKey{}); state != rep {
 				return nil, fmt.Errorf("host state = %v, want %d", state, rep)
 			}
@@ -573,17 +572,17 @@ func TestForwardedGuestResourceTypeArguments(t *testing.T) {
 	}
 	defer rt.Close()
 	err = rt.WithInstance(ctx, guestResourceTypeArguments, func(in *component.Instance) error {
-		if _, err := in.Invoke(ctx, "run"); err != nil {
+		if _, err := in.Call(ctx, "run"); err != nil {
 			return err
 		}
-		if _, err := in.Invoke(ctx, "run-grouped"); err != nil {
+		if _, err := in.Call(ctx, "run-grouped"); err != nil {
 			return err
 		}
 		for _, check := range []struct {
 			name string
 			want uint32
 		}{{"count-first", 52}, {"count-second", 20}} {
-			result, err := in.Invoke(ctx, check.name)
+			result, err := in.Call(ctx, check.name)
 			if err != nil || !reflect.DeepEqual(result, []component.Value{check.want}) {
 				return fmt.Errorf("%s = %v, %v; want [%d]", check.name, result, err, check.want)
 			}
@@ -607,7 +606,7 @@ func TestNestedGuestResourcePackage(t *testing.T) {
 	defer rt.Close()
 	err = rt.WithInstance(ctx, guestResourcePackage, func(in *component.Instance) error {
 		for _, export := range []string{"run", "run-relayed"} {
-			if _, err := in.Invoke(ctx, export); err != nil {
+			if _, err := in.Call(ctx, export); err != nil {
 				return err
 			}
 		}
@@ -615,13 +614,13 @@ func TestNestedGuestResourcePackage(t *testing.T) {
 			name string
 			want uint32
 		}{{"count-first", 22}, {"count-second", 26}} {
-			result, err := in.Invoke(ctx, check.name)
+			result, err := in.Call(ctx, check.name)
 			if err != nil || !reflect.DeepEqual(result, []component.Value{check.want}) {
 				return fmt.Errorf("%s = %v, %v; want [%d]", check.name, result, err, check.want)
 			}
 		}
 		return nil
-	}, component.WithStrictHostImports())
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -638,10 +637,10 @@ func TestForwardedGuestResourceInAsyncRecord(t *testing.T) {
 	}
 	defer rt.Close()
 	err = rt.WithInstance(ctx, guestResourceAsyncRecord, func(in *component.Instance) error {
-		if _, err := in.Invoke(ctx, "run"); err != nil {
+		if _, err := in.Call(ctx, "run"); err != nil {
 			return err
 		}
-		result, err := in.Invoke(ctx, "count")
+		result, err := in.Call(ctx, "count")
 		if err != nil || !reflect.DeepEqual(result, []component.Value{uint32(65)}) {
 			return fmt.Errorf("provider destructor count = %v, %v; want [65]", result, err)
 		}

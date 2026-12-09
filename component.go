@@ -1,27 +1,29 @@
 // Package component runs WebAssembly Component Model binaries through Wago.
 //
-// The package owns Component Model decoding, graph linking, Canonical ABI
-// lift/lower, resources, and typed host imports. Core Wasm compilation and
-// execution stay behind three reviewed Wago authorities. WASI and other world
-// policy belong in plugins that consume Contract.
+// Embedders start a Runtime, compile a Component once, and call its exports or
+// open scoped instances with host functions:
 //
-// A consuming plugin declares Contract in its PluginDefinition and acquires a
-// typed reference during registration:
+//	rt, err := component.NewRuntime(ctx)
+//	if err != nil {
+//		return err
+//	}
+//	defer rt.Close()
 //
-//	components, err := plugin.Require(reg, component.Contract)
+//	comp, err := rt.Compile(ctx, wasm,
+//		component.Func("example:host/math@1.0.0", "add", func(a, b uint32) uint32 {
+//			return a + b
+//		}),
+//	)
+//	if err != nil {
+//		return err
+//	}
+//	defer comp.Close()
 //
-// Calls stay inside both the contract lease and the component instance's
-// lifetime:
+//	sum, err := component.Call[uint32](ctx, comp, "add", uint32(2), uint32(3))
 //
-//	err := components.With(func(service component.Service) error {
-//		return service.WithInstance(ctx, componentWasm, func(in *component.Instance) error {
-//			_, err := in.Call(ctx, "wasi:cli/run@0.2.3#run")
-//			return err
-//		})
-//	})
-//
-// The service closes the instance before WithInstance returns. Neither the
-// service nor the instance may be retained outside its callback.
+// Wago plugins that consume Component Model execution through the reviewed
+// plugin graph declare Contract in their PluginDefinition and lease Service
+// through plugin.Require.
 package component
 
 import (
@@ -30,23 +32,24 @@ import (
 )
 
 // Instance is a live component instance. It is valid only during the
-// Service.WithInstance callback that supplied it.
+// WithInstance callback that supplied it.
 type Instance = instance.Instance
 
 // PendingCall is a live CallAsync invocation, suspended awaiting external
 // import completions. See Instance.CallAsync.
 type PendingCall = instance.PendingCall
 
-// Option configures one component instantiation.
+// Option configures one component compilation or instantiation.
 type Option = instance.Option
 
 // CompileCache amortizes component decoding and embedded core-module
 // compilation across repeated Service.WithInstance calls. A cache belongs to
 // one loaded Component Model provider and must be closed before that runtime.
+// Embedders using Runtime.Compile do not need to manage a CompileCache.
 type CompileCache = instance.CompileCache
 
-// WithCompileCache reuses cache across component instantiations. A Prepared
-// component always uses the cache it owns.
+// WithCompileCache reuses cache across component instantiations. A compiled
+// Component always uses the cache it owns.
 func WithCompileCache(cache *CompileCache) Option { return instance.WithCompileCache(cache) }
 
 // NewCompileCache returns an empty compile cache. Close it before closing the
@@ -57,7 +60,7 @@ func NewCompileCache() *CompileCache { return instance.NewCompileCache() }
 // a WIT type.
 type Value = abi.Value
 
-// HostFunc implements a synchronous component import.
+// HostFunc implements a synchronous component import using raw ABI values.
 type HostFunc = instance.HostFunc
 
 // AsyncHostFunc implements an async-lowered component import.
@@ -65,16 +68,3 @@ type AsyncHostFunc = instance.AsyncHostFunc
 
 // AsyncCall is the completion handle supplied to an AsyncHostFunc.
 type AsyncCall = instance.AsyncCall
-
-// WithImport registers a synchronous component import. For a standalone
-// function, pass its import name as iface and an empty name. For a function
-// inside a nested interface, join the interface names with "#".
-func WithImport(iface, name string, fn HostFunc, params, results []TypeDesc) Option {
-	return instance.WithImport(iface, name, fn, params, results)
-}
-
-// WithAsyncImport registers an async-lowered component import. It uses the
-// same interface and function names as WithImport.
-func WithAsyncImport(iface, name string, fn AsyncHostFunc, params, results []TypeDesc) Option {
-	return instance.WithAsyncImport(iface, name, fn, params, results)
-}

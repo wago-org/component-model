@@ -27,7 +27,7 @@ func TestTypedHostChar(t *testing.T) {
 	}
 	defer rt.Close()
 
-	mapChar := component.WithHostFunction("map-char", "", func(_ context.Context, value component.Char) (component.Char, error) {
+	mapChar := component.Func("map-char", "", func(_ context.Context, value component.Char) (component.Char, error) {
 		switch value {
 		case 'é':
 			return '🦦', nil
@@ -39,12 +39,12 @@ func TestTypedHostChar(t *testing.T) {
 	})
 	for _, export := range []string{"through-guest", "direct"} {
 		t.Run(export, func(t *testing.T) {
-			prepared, err := rt.Prepare(ctx, typedHostCharComponent, mapChar)
+			prepared, err := rt.Compile(ctx, typedHostCharComponent, mapChar)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer prepared.Close()
-			got, err := component.OneResult[rune](prepared.Call(ctx, export, 'é'))
+			got, err := component.Call[rune](ctx, prepared, export, 'é')
 			if err != nil || got != '🦦' {
 				t.Fatalf("call = %U, %v, want U+1F9A6", got, err)
 			}
@@ -56,7 +56,7 @@ func TestTypedHostChar(t *testing.T) {
 			}
 		})
 	}
-	s32 := component.WithHostFunction("map-char", "", func(_ context.Context, value int32) (int32, error) {
+	s32 := component.Func("map-char", "", func(_ context.Context, value int32) (int32, error) {
 		return value, nil
 	})
 	err = rt.WithInstance(ctx, typedHostCharComponent, func(*component.Instance) error {
@@ -76,29 +76,29 @@ func TestTypedHostFunctions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
-	adjust := component.WithHostFunction("adjust", "", func(_ context.Context, value int8) (int8, error) {
+	adjust := component.Func("adjust", "", func(_ context.Context, value int8) (int8, error) {
 		return value + 1, nil
 	})
-	transform := component.WithHostFunction("transform", "", func(_ context.Context, data []byte) ([]byte, error) {
+	transform := component.Func("transform", "", func(_ context.Context, data []byte) ([]byte, error) {
 		data[0]++
 		return data, nil
 	})
 	notifications := make(chan uint32, 1)
-	notify := component.WithHostProcedure("notify", "", func(_ context.Context, value uint32) error {
+	notify := component.Func("notify", "", func(_ context.Context, value uint32) error {
 		notifications <- value
 		return nil
 	})
 	err = rt.WithInstance(ctx, typedHostComponent, func(in *component.Instance) error {
-		adjusted, err := component.OneResult[int32](in.Invoke(ctx, "adjust", int32(-3)))
+		adjusted, err := component.Call[int32](ctx, in, "adjust", int32(-3))
 		if adjusted != -2 || err != nil {
 			return fmt.Errorf("adjust = %d, %v, want -2", adjusted, err)
 		}
 		input := []component.Value{uint32(3), uint32(8)}
-		transformed, err := component.OneResult[[]byte](in.Invoke(ctx, "transform", input))
+		transformed, err := component.Call[[]byte](ctx, in, "transform", input)
 		if err != nil || !bytes.Equal(transformed, []byte{4, 8}) || input[0] != uint32(3) {
 			return fmt.Errorf("transform = %v, %v, input = %v", transformed, err, input)
 		}
-		results, err := in.Invoke(ctx, "notify", uint32(42))
+		results, err := in.Call(ctx, "notify", uint32(42))
 		if err != nil || len(results) != 0 {
 			return fmt.Errorf("notify = %v, %v, want no results", results, err)
 		}
@@ -111,7 +111,7 @@ func TestTypedHostFunctions(t *testing.T) {
 		default:
 			return errors.New("notify returned before invoking its callback")
 		}
-	}, component.WithStrictHostImports(), adjust, transform, notify)
+	}, adjust, transform, notify)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,34 +126,40 @@ func TestPreparedCallWithOptions(t *testing.T) {
 	defer rt.Close()
 
 	adjust := func(offset int8) component.Option {
-		return component.WithHostFunction("adjust", "", func(_ context.Context, value int8) (int8, error) {
+		return component.Func("adjust", "", func(_ context.Context, value int8) (int8, error) {
 			return value + offset, nil
 		})
 	}
-	transform := component.WithHostFunction("transform", "", func(_ context.Context, data []byte) ([]byte, error) {
+	transform := component.Func("transform", "", func(_ context.Context, data []byte) ([]byte, error) {
 		return append(data, 42), nil
 	})
-	notify := component.WithHostProcedure("notify", "", func(context.Context, uint32) error { return nil })
-	prepared, err := rt.Prepare(ctx, typedHostComponent, component.WithStrictHostImports(), transform, notify)
+	notify := component.Func("notify", "", func(context.Context, uint32) error { return nil })
+	prepared, err := rt.Compile(ctx, typedHostComponent, transform, notify)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer prepared.Close()
 
 	for _, offset := range []int8{2, 3} {
-		got, err := component.OneResult[int32](
-			prepared.CallWithOptions(ctx, "adjust", []component.Value{int32(10)}, adjust(offset)),
-		)
+		var got int32
+		err := prepared.WithInstance(ctx, func(in *component.Instance) error {
+			var err error
+			got, err = component.Call[int32](ctx, in, "adjust", int32(10))
+			return err
+		}, adjust(offset))
 		if want := 10 + int32(offset); err != nil || got != want {
-			t.Fatalf("CallWithOptions = %d, %v, want %d", got, err, want)
+			t.Fatalf("WithInstance adjust = %d, %v, want %d", got, err, want)
 		}
 	}
 	if _, err := prepared.Call(ctx, "adjust", int32(10)); err == nil || !strings.Contains(err.Error(), "adjust") {
 		t.Fatalf("Call without the request binding = %v, want a missing adjust import error", err)
 	}
-	got, err := component.OneResult[[]byte](
-		prepared.CallWithOptions(ctx, "transform", []component.Value{[]component.Value{uint32(10)}}, adjust(4)),
-	)
+	var got []byte
+	err = prepared.WithInstance(ctx, func(in *component.Instance) error {
+		var err error
+		got, err = component.Call[[]byte](ctx, in, "transform", []component.Value{uint32(10)})
+		return err
+	}, adjust(4))
 	if err != nil || !bytes.Equal(got, []byte{10, 42}) {
 		t.Fatalf("Call with shared binding = %v, %v, want [10 42]", got, err)
 	}
@@ -166,18 +172,18 @@ func TestTypedHostRegistrationChecksDeclaredTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rt.Close()
-	transform := component.WithHostFunction("transform", "", func(_ context.Context, data []byte) ([]byte, error) { return data, nil })
-	notify := component.WithHostProcedure("notify", "", func(context.Context, uint32) error { return nil })
+	transform := component.Func("transform", "", func(_ context.Context, data []byte) ([]byte, error) { return data, nil })
+	notify := component.Func("notify", "", func(context.Context, uint32) error { return nil })
 	for _, testcase := range []struct {
 		name      string
 		wasm      []byte
 		binding   component.Option
 		wantError string
 	}{
-		{"lowered argument", declaredHostImport, component.WithHostFunction("host", "score", func(context.Context, uint32) (uint32, error) { return 0, nil }), "typed host callback uses u32, component declares record"},
-		{"re-exported result", typedHostComponent, component.WithHostFunction("adjust", "", func(context.Context, int8) (int32, error) { return 0, nil }), "typed host callback uses s32, component declares s8"},
-		{"procedure arity", typedHostComponent, component.WithHostProcedure("adjust", "", func(context.Context, int8) error { return nil }), "typed host callback returns no results"},
-		{"nil callback", typedHostComponent, component.WithHostProcedure[int8]("adjust", "", nil), "has a nil callback"},
+		{"lowered argument", declaredHostImport, component.Func("host", "score", func(context.Context, uint32) (uint32, error) { return 0, nil }), "typed host callback uses u32, component declares record"},
+		{"re-exported result", typedHostComponent, component.Func("adjust", "", func(context.Context, int8) (int32, error) { return 0, nil }), "typed host callback uses s32, component declares s8"},
+		{"procedure arity", typedHostComponent, component.Func("adjust", "", func(context.Context, int8) error { return nil }), "typed host callback returns no results"},
+		{"nil callback", typedHostComponent, component.Func("adjust", "", nil), "requires a non-nil function"},
 	} {
 		t.Run(testcase.name, func(t *testing.T) {
 			err := rt.WithInstance(ctx, testcase.wasm, func(*component.Instance) error {
@@ -191,18 +197,28 @@ func TestTypedHostRegistrationChecksDeclaredTypes(t *testing.T) {
 	}
 }
 
-func TestOneResult(t *testing.T) {
+type stubCaller struct {
+	results []component.Value
+	err     error
+}
+
+func (s stubCaller) Call(context.Context, string, ...component.Value) ([]component.Value, error) {
+	return s.results, s.err
+}
+
+func TestCallHelper(t *testing.T) {
+	ctx := context.Background()
 	sentinel := errors.New("guest failed")
-	if _, err := component.OneResult[uint32](nil, sentinel); err != sentinel {
+	if _, err := component.Call[uint32](ctx, stubCaller{err: sentinel}, "f"); err != sentinel {
 		t.Fatalf("call error = %v, want sentinel", err)
 	}
-	if _, err := component.OneResult[uint32]([]component.Value{int32(1)}, nil); err == nil || !strings.Contains(err.Error(), "want uint32") {
+	if _, err := component.Call[uint32](ctx, stubCaller{results: []component.Value{int32(1)}}, "f"); err == nil || !strings.Contains(err.Error(), "want uint32") {
 		t.Fatalf("type error = %v", err)
 	}
-	if _, err := component.OneResult[uint32](nil, nil); err == nil {
+	if _, err := component.Call[uint32](ctx, stubCaller{}, "f"); err == nil {
 		t.Fatal("accepted zero results")
 	}
-	if result, err := component.OneResult[component.Value]([]component.Value{nil}, nil); result != nil || err != nil {
+	if result, err := component.Call[component.Value](ctx, stubCaller{results: []component.Value{nil}}, "f"); result != nil || err != nil {
 		t.Fatalf("option::none = %v, %v, want nil", result, err)
 	}
 }
@@ -220,18 +236,18 @@ func TestTypedHostFunctionArities(t *testing.T) {
 	defer rt.Close()
 
 	flushed := make(chan struct{}, 1)
-	now := component.WithHostFunction0("now", "", func(context.Context) (uint64, error) {
+	now := component.Func("now", "", func(context.Context) (uint64, error) {
 		return 123, nil
 	})
-	flush := component.WithHostProcedure0("flush", "", func(context.Context) error {
+	flush := component.Func("flush", "", func(context.Context) error {
 		flushed <- struct{}{}
 		return nil
 	})
-	adjust := component.WithHostFunction2("adjust", "", func(_ context.Context, data []byte, offset int16) (int16, error) {
+	adjust := component.Func("adjust", "", func(_ context.Context, data []byte, offset int16) (int16, error) {
 		return int16(data[0]) + offset, nil
 	})
 	written := uint32(0)
-	write := component.WithHostProcedure2("write", "", func(_ context.Context, channel uint32, data []byte) error {
+	write := component.Func("write", "", func(_ context.Context, channel uint32, data []byte) error {
 		if !bytes.Equal(data, []byte{5, 7}) {
 			return fmt.Errorf("write data = %v", data)
 		}
@@ -239,11 +255,11 @@ func TestTypedHostFunctionArities(t *testing.T) {
 		return nil
 	})
 	err = rt.WithInstance(ctx, typedHostAritiesComponent, func(in *component.Instance) error {
-		value, err := component.OneResult[uint64](in.Invoke(ctx, "now"))
+		value, err := component.Call[uint64](ctx, in, "now")
 		if err != nil || value != 123 {
 			return fmt.Errorf("now = %d, %v, want 123", value, err)
 		}
-		if _, err := in.Invoke(ctx, "flush"); err != nil {
+		if _, err := in.Call(ctx, "flush"); err != nil {
 			return err
 		}
 		select {
@@ -252,24 +268,24 @@ func TestTypedHostFunctionArities(t *testing.T) {
 			return errors.New("flush returned before invoking its callback")
 		}
 		data := []component.Value{uint32(5), uint32(7)}
-		result, err := component.OneResult[int32](in.Invoke(ctx, "adjust", data, int32(-11)))
+		result, err := component.Call[int32](ctx, in, "adjust", data, int32(-11))
 		if err != nil || result != -6 {
 			return fmt.Errorf("adjust = %d, %v, want -6", result, err)
 		}
-		if _, err := in.Invoke(ctx, "write", uint32(42), data); err != nil {
+		if _, err := in.Call(ctx, "write", uint32(42), data); err != nil {
 			return err
 		}
 		if written != 42 {
 			return fmt.Errorf("write channel = %d, want 42", written)
 		}
 		return nil
-	}, component.WithStrictHostImports(), now, flush, adjust, write)
+	}, now, flush, adjust, write)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	wrongArity := component.WithHostProcedure("flush", "", func(context.Context, uint32) error { return nil })
-	wrongOffset := component.WithHostFunction2("adjust", "", func(context.Context, []byte, uint32) (int16, error) {
+	wrongArity := component.Func("flush", "", func(context.Context, uint32) error { return nil })
+	wrongOffset := component.Func("adjust", "", func(context.Context, []byte, uint32) (int16, error) {
 		return 0, nil
 	})
 	for _, test := range []struct {

@@ -3,6 +3,7 @@ package instance
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"sync"
 
@@ -66,10 +67,10 @@ type CompileCache struct {
 	mu     sync.Mutex
 	bySize map[int]coreCompileBucket
 
-	// decMu guards byComp -- a separate lock so a decode cache hit never
-	// contends with a concurrent compile (bySize) lookup.
-	decMu  sync.Mutex
-	byComp map[string]*binary.Component
+	// decMu guards byComp -- a separate RWMutex so concurrent decode cache hits
+	// never contend with each other or with compile (bySize) lookups.
+	decMu  sync.RWMutex
+	byComp map[[32]byte]*binary.Component
 
 	// abiMu guards byABI -- per-export ABI metadata (flatten/type-resolution),
 	// keyed by the shared *binary.Component pointer (stable across
@@ -137,7 +138,7 @@ type graphPlan struct {
 func NewCompileCache() *CompileCache {
 	return &CompileCache{
 		bySize: make(map[int]coreCompileBucket),
-		byComp: make(map[string]*binary.Component),
+		byComp: make(map[[32]byte]*binary.Component),
 		byABI:  make(map[*binary.Component]map[uint32]*boundExportABI),
 		byPlan: make(map[*binary.Component]*graphPlan),
 	}
@@ -256,23 +257,19 @@ func (c *CompileCache) getOrDecode(componentBytes []byte) (*binary.Component, *p
 	if c.matchesPreparedBytes(componentBytes) {
 		return c.preparedComponent, c.preparedLinking, nil
 	}
-	// The hit path uses the map[string(byteslice)] idiom, which the Go compiler
-	// lowers to a no-copy lookup -- so a cache hit allocates nothing (crucial:
-	// componentBytes can be tens of KB). The full string key is materialized
-	// only on the store (miss) path.
-	c.decMu.Lock()
-	if comp, ok := c.byComp[string(componentBytes)]; ok {
-		c.decMu.Unlock()
+	key := sha256.Sum256(componentBytes)
+	c.decMu.RLock()
+	if comp, ok := c.byComp[key]; ok {
+		c.decMu.RUnlock()
 		return comp, nil, nil
 	}
-	c.decMu.Unlock()
+	c.decMu.RUnlock()
 
 	_, comp, err := decodeOwnedComponent(componentBytes)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	key := string(componentBytes) // copy into the map key; safe if the caller reuses the backing array
 	c.decMu.Lock()
 	defer c.decMu.Unlock()
 	if existing, ok := c.byComp[key]; ok {
@@ -379,6 +376,12 @@ func (c *CompileCache) compile(ctx context.Context, r wazy.Runtime, entry *compi
 // underlying compiled code is gone. Safe to call once, typically alongside
 // closing the Runtime this cache was paired with.
 func (c *CompileCache) Close(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	if c.closed {
