@@ -1,13 +1,16 @@
 // Package component runs WebAssembly Component Model binaries through Wago.
 //
-// Embedders start a Runtime, compile a Component once, and call its exports or
-// open scoped instances with host functions:
+// Embedders create a *wago.Runtime, attach a component.Runtime to it, compile
+// a Component once, and call its exports or open scoped instances with host
+// functions:
 //
-//	rt, err := component.NewRuntime(ctx)
+//	wagoRT := wago.NewRuntime()
+//	defer wagoRT.Close()
+//
+//	rt, err := component.NewRuntime(ctx, wagoRT)
 //	if err != nil {
 //		return err
 //	}
-//	defer rt.Close()
 //
 //	imports := component.NewImports()
 //	imports.HostFunc("example:host/math@1.0.0", "add", func(a, b uint32) uint32 {

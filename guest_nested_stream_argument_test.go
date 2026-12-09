@@ -14,7 +14,7 @@ var guestNestedStreamArgument []byte
 
 func TestGuestAcceptsNestedStreamArgument(t *testing.T) {
 	ctx := context.Background()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

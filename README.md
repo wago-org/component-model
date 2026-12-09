@@ -27,14 +27,16 @@ wago add github.com/wago-org/component-model
 
 ## Quick start
 
-Start a `Runtime`, compile a `.wasm` component once, and call its exports:
+Start a `wago.Runtime`, attach a `component.Runtime` to it, compile a `.wasm` component once, and call its exports:
 
 ```go
-rt, err := component.NewRuntime(ctx)
+wagoRT := wago.NewRuntime()
+defer wagoRT.Close()
+
+rt, err := component.NewRuntime(ctx, wagoRT)
 if err != nil {
     return err
 }
-defer rt.Close()
 
 comp, err := rt.Compile(ctx, wasm)
 if err != nil {
@@ -121,7 +123,10 @@ err = comp.WithInstance(ctx, func(in *component.Instance) error {
 - **Core instance & memory limits:** configure runtime-wide budgets with `component.WithMaxInstances(n)` and `component.WithMaxMemory(bytes)`:
 
 ```go
-rt, err := component.NewRuntime(ctx,
+wagoRT := wago.NewRuntime()
+defer wagoRT.Close()
+
+rt, err := component.NewRuntime(ctx, wagoRT,
     component.WithMaxInstances(16),
     component.WithMaxMemory(256 << 20),
 )

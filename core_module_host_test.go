@@ -40,7 +40,7 @@ var coreModuleExportingGlobal = []byte{
 
 func TestWithCoreModuleValidatesImportedInstanceModule(t *testing.T) {
 	ctx := context.Background()
-	runtime, err := component.NewRuntime(ctx)
+	runtime, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestWithCoreModuleValidatesImportedInstanceModule(t *testing.T) {
 
 func TestWithCoreModuleValidatesDirectModule(t *testing.T) {
 	ctx := context.Background()
-	runtime, err := component.NewRuntime(ctx)
+	runtime, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestWithCoreModuleValidatesDirectModule(t *testing.T) {
 
 func TestExportedCoreModuleFeedsImportedInstance(t *testing.T) {
 	ctx := context.Background()
-	runtime, err := component.NewRuntime(ctx)
+	runtime, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestExportedCoreModuleFeedsImportedInstance(t *testing.T) {
 
 func TestWithCoreModuleOwnsRegisteredBytes(t *testing.T) {
 	ctx := context.Background()
-	runtime, err := component.NewRuntime(ctx)
+	runtime, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestWithCoreModuleOwnsRegisteredBytes(t *testing.T) {
 
 func TestCoreModuleFromComponentArgument(t *testing.T) {
 	ctx := context.Background()
-	runtime, err := component.NewRuntime(ctx)
+	runtime, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

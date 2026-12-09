@@ -389,7 +389,7 @@ func TestExplicitThreadCanResolveAfterImplicitExit(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	rt, err := component.NewRuntime(ctx, component.WithMaxMemory(1<<40))
+	rt, err := newComponentRuntime(t, ctx, component.WithMaxMemory(1<<40))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +418,7 @@ func TestWasmtimeSubtaskUsesCallerHandleLimit(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	rt, err := component.NewRuntime(ctx)
+	rt, err := newComponentRuntime(t, ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
